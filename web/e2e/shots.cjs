@@ -11,7 +11,7 @@ const kp = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(path
     await ctx.addInitScript({ path: path.join(__dirname, "demo-wallet.js") });
     const p = await ctx.newPage(); const errs = [];
     p.on("pageerror", (e) => errs.push(e.message));
-    await p.goto("http://localhost:4173/", { waitUntil: "networkidle" });
+    await p.goto(process.env.URL || "http://localhost:4173/", { waitUntil: "networkidle" });
     await p.waitForTimeout(2500);
     if (connect) { await p.getByRole("button", { name: /Select Wallet/i }).first().click(); await p.getByText("Flinch Demo Wallet").click(); }
     await p.waitForTimeout(8000);

@@ -2,7 +2,7 @@
 
 **Five-minute volatility markets on Solana.** Every round asks one question: *will BTC (or SOL) move at least X%, up or down, in the next five minutes?* Buy **Flinch** if you expect a jolt, **Freeze** if you expect calm. Winning shares pay 1 USDC.
 
-Live app (devnet): https://flinch.vercel.app · built on the [pm-AMM](https://predict-pm-amm.dev) by PREDICT
+Live app (devnet): https://flinch-taupe.vercel.app · built on the [pm-AMM](https://predict-pm-amm.dev) by PREDICT
 
 ---
 
