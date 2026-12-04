@@ -23,9 +23,9 @@ Flinch makes that one thing tradable, with a single tap and no options chain to 
    `X = 0.59 · σ₁ₘ · √5`, where σ₁ₘ is an EWMA (half-life 30 min) of one-minute log returns.
    The constant was fitted on 30 days of data and checked on the next 30: Flinch won **50.8%** of BTC rounds and **50.8%** of SOL rounds out of sample ([research/calibrate_threshold.py](research/calibrate_threshold.py)).
 3. Anyone trades Flinch ⇄ Freeze ⇄ USDC on the pm-AMM until the deadline, and can exit early by selling back to the pool.
-4. At the deadline the keeper reads the **last Binance spot trade before the start second and before the end second** (public 1-second klines), and resolves the market. The resolve transaction carries a memo with both prices and their exact seconds:
-   `flinch:v1|SOL|thr=0.321%|src=binance-1s|start=66.33@1796391495|end=66.6@1796391799|move=0.4071%|FLINCH`
-   so anyone can re-check a result with one public HTTP call.
+4. At the deadline the keeper takes, on **four exchanges (Binance, OKX, Coinbase, Kraken)**, the last trade before the round's first second and before its last second, and settles on the **median of the four moves**. At least three venues must report, so no single exchange that is down, lagging or briefly off-market can decide a round, and USD vs USDT quotes cancel out. The resolve transaction carries a memo with every venue's prices and seconds:
+   `flinch:v2|BTC|thr=0.263%|median_move=0.6657%|FLINCH|binance=51621.28@1796393941>51969.2@1796394246;okx=51619.2@1796393941>51976.2@1796394246;coinbase=51535.98@1796393941>51874.81@1796394246;kraken=51548.6@1796393941>51886.2@1796394246`
+   so anyone can re-check a result with public HTTP calls.
 5. Winners claim 1 USDC per share. The keeper recycles its LP residuals and starts the next round.
 
 ## Why the pm-AMM (and not an order book, LMSR or x·y=k)
@@ -44,7 +44,7 @@ Other properties Flinch relies on:
 
 | Path | What it is |
 |---|---|
-| [`keeper/keeper.cjs`](keeper/keeper.cjs) | Opens rounds, computes thresholds, settles from Binance prices with a memo proof, recycles LP funds. Runs as a systemd service. |
+| [`keeper/keeper.cjs`](keeper/keeper.cjs) | Opens rounds, computes thresholds, settles on the median move of four exchanges with a memo proof, recycles LP funds. Runs as a systemd service. |
 | [`keeper/test/`](keeper/test) | End-to-end scripts for the trader path: buy Flinch, sell part back, buy Freeze, wait for settlement, claim. |
 | [`web/`](web) | Vite + React app: live price trace with the ±X band, countdown, one-tap Flinch/Freeze, positions, sell-back, claim, last-rounds tape, devnet faucet button. Wallets via Wallet Standard (Phantom, Solflare, Backpack). |
 | [`research/`](research) | Threshold calibration, plus the volatility research Flinch grew out of. |
@@ -66,8 +66,8 @@ Devnet uses the pm-AMM's mock USDC; the app's "Get test mUSDC" button calls the 
 ## Verify a round yourself
 
 1. Open any market in the "Last rounds" tape (links to Solana Explorer) and find the resolve transaction's memo.
-2. Fetch the two seconds it names, e.g. `https://data-api.binance.vision/api/v3/klines?symbol=SOLUSDT&interval=1s&startTime=1796391494000&limit=1` (the close of the second before `start`).
-3. Compare `|end/start − 1|` with the threshold in the market's name.
+2. For each venue it lists, fetch the trade at the named second, e.g. Binance `https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=1s&startTime=<sec×1000>&limit=1`, OKX `https://www.okx.com/api/v5/market/history-candles?instId=BTC-USDT&bar=1s&after=<(sec+1)×1000>&limit=1`, Kraken `https://api.kraken.com/0/public/Trades?pair=XBTUSD&since=<sec×10⁹>`.
+3. Take the median of the per-venue moves and compare its absolute value with the threshold in the market's name.
 
 ## Built during the hackathon
 
@@ -75,7 +75,7 @@ Everything in this repository (keeper, web app, calibration) was written for the
 
 ## Honest limits
 
-- **Settlement is keeper-run.** The pm-AMM resolves by market authority; Flinch makes that authority a public, deterministic rule with an on-chain memo of its inputs. A Pyth Pro or Switchboard feed can replace the Binance reference later.
+- **Settlement is keeper-run.** The pm-AMM resolves by market authority; Flinch makes that authority a public, deterministic rule (median of four exchanges) with an on-chain memo of its inputs. A signed oracle (Pyth Pro, Switchboard) can be added as a fifth leg.
 - **Each round costs ~0.022 SOL of rent** that the program doesn't return today, which sets the cadence.
 - **Devnet first.** Mainnet rounds need a funded keeper wallet and real USDC liquidity.
 

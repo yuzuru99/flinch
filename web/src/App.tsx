@@ -3,7 +3,7 @@ import { useAnchorWallet, useConnection, useWallet } from "@solana/wallet-adapte
 import { WalletMultiButton } from "@solana/wallet-adapter-react-ui";
 import { AnchorProvider } from "@anchor-lang/core";
 import { PmAmmClient, mapAnchorError, type SwapDirection } from "@pm-amm/sdk";
-import { ASSETS, BINANCE, CLUSTER, FAUCET, PROGRAM_ID, USDC_LABEL, USDC_MINT, explorerAddr, explorerTx, type Asset } from "./config";
+import { ASSETS, CLUSTER, FAUCET, PROGRAM_ID, USDC_LABEL, USDC_MINT, explorerAddr, explorerTx, type Asset } from "./config";
 import {
   fetchHoldings,
   fetchTicks,
@@ -335,10 +335,10 @@ export default function App() {
           <section className="card rules">
             <h2>Rules</h2>
             <p>
-              Resolves <b className="fl">Flinch</b> if {asset} ends the round at least the stated percentage above or below where it started; otherwise <b className="fz">Freeze</b>. Start and end prices are the last Binance {BINANCE[asset]} spot trade before the round's first and last second (public one-second klines).
+              Resolves <b className="fl">Flinch</b> if {asset} ends the round at least the stated percentage above or below where it started; otherwise <b className="fz">Freeze</b>. The move is the median of four exchanges (Binance, OKX, Coinbase and Kraken), each measured from its last trade before the round's first second to its last trade before the deadline. At least three exchanges must report, so no single venue can decide a round. The chart above shows Binance for speed.
             </p>
             <p>
-              The line is set when the round opens, so both sides start near 50%: 0.59 × the EWMA of one-minute volatility × √5. On 30 days the rule had never seen, Flinch won 50.8% of rounds. Settlement runs automatically about ten seconds after the deadline, and the settle transaction records both prices in a memo so anyone can check them. Each winning share pays 1 {USDC_LABEL}.
+              The line is set when the round opens, so both sides start near 50%: 0.59 × the EWMA of one-minute volatility × √5. On 30 days the rule had never seen, Flinch won 50.8% of rounds. Settlement runs automatically about ten seconds after the deadline, and the settle transaction records every exchange's prices in a memo so anyone can check them. Each winning share pays 1 {USDC_LABEL}.
             </p>
           </section>
 

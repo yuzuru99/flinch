@@ -5,10 +5,11 @@
 //   - thr is set so the fair YES price is ~50% (calibrated on 60 days of Binance 1m data:
 //     thr = 0.59 · σ_1m · √(minutes), σ_1m = EWMA (half-life 30 min) of the last 120 1m returns;
 //     out-of-sample hit rate 50.8% BTC / 50.8% SOL).
-//   - Start and end prices: the last Binance spot trade price before the market's on-chain start_ts
-//     and end_ts (1-second kline close, public data-api.binance.vision; no API key).
-//   - The resolve transaction carries a Memo with both prices and their exact seconds, so anyone
-//     can re-check the outcome with one public HTTP call.
+//   - Settlement: for each of Binance, OKX, Coinbase and Kraken, the last trade before the market's
+//     on-chain start_ts and end_ts (public endpoints, no API keys). The outcome uses the MEDIAN of the
+//     per-venue moves and needs at least 3 venues, so no single exchange can decide a round.
+//   - The resolve transaction carries a Memo with every venue's prices and seconds, so anyone can
+//     re-check the outcome with public HTTP calls.
 //
 // CommonJS on purpose (@anchor-lang/core is CJS).
 
@@ -42,7 +43,6 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const now = () => Math.floor(Date.now() / 1000);
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
-for (const a of ASSETS) if (!BINANCE[a]) throw new Error(`unknown asset ${a}`);
 
 function loadKeypair() {
   return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(KEYPAIR, "utf8"))));
@@ -83,18 +83,77 @@ async function threshold(asset, minutes) {
   return K * s1 * Math.sqrt(minutes);
 }
 
-// ---------- reference price: last Binance spot trade before second `ts` ----------
-async function priceAt(asset, ts) {
-  const k = await getJson(`https://data-api.binance.vision/api/v3/klines?symbol=${BINANCE[asset]}&interval=1s&startTime=${(ts - 120) * 1000}&endTime=${ts * 1000 - 1}&limit=1000`);
-  if (!Array.isArray(k) || !k.length) throw new Error("no binance print");
-  const last = k[k.length - 1];
-  const sec = Math.floor(last[0] / 1000);
-  // Binance publishes 1 s klines with a short delay. If the last second before `ts` isn't there yet,
-  // retry later instead of settling on an older print. (A second with no trades has no kline; after
-  // 60 s we accept the latest earlier print, which is then the true last trade.)
-  if (sec < ts - 1 && now() - ts < 60) throw new Error(`binance not caught up (${ts - 1 - sec}s behind)`);
-  return { price: Number(last[4]), sec };
+// ---------- reference prices: four exchanges, last trade before second `ts` ----------
+// Settlement uses the MEDIAN of the per-venue moves (end/start - 1), so a single exchange that is
+// down, lagging or briefly off-market cannot decide a round, and USD vs USDT quotes don't matter.
+const VENUES = {
+  BTC: { binance: "BTCUSDT", okx: "BTC-USDT", coinbase: "BTC-USD", kraken: "XBTUSD" },
+  SOL: { binance: "SOLUSDT", okx: "SOL-USDT", coinbase: "SOL-USD", kraken: "SOLUSD" },
+  ETH: { binance: "ETHUSDT", okx: "ETH-USDT", coinbase: "ETH-USD", kraken: "ETHUSD" },
+};
+const fresh = (sec, ts) => {
+  // the venue must already show the last second before ts (or, after 60 s, a quiet second is final)
+  if (sec < ts - 1 && now() - ts < 60) throw new Error(`not caught up (${ts - 1 - sec}s behind)`);
+};
+const PRICE_AT = {
+  async binance(sym, ts) {
+    const k = await getJson(`https://data-api.binance.vision/api/v3/klines?symbol=${sym}&interval=1s&startTime=${(ts - 120) * 1000}&endTime=${ts * 1000 - 1}&limit=1000`);
+    if (!Array.isArray(k) || !k.length) throw new Error("no print");
+    const last = k[k.length - 1], sec = Math.floor(last[0] / 1000);
+    fresh(sec, ts);
+    return { price: Number(last[4]), sec };
+  },
+  async okx(sym, ts) {
+    const j = await getJson(`https://www.okx.com/api/v5/market/history-candles?instId=${sym}&bar=1s&after=${ts * 1000}&limit=1`);
+    const c = j && j.data && j.data[0];
+    if (!c) throw new Error("no print");
+    const sec = Math.floor(Number(c[0]) / 1000);
+    fresh(sec, ts);
+    return { price: Number(c[4]), sec };
+  },
+  async kraken(sym, ts) {
+    const j = await getJson(`https://api.kraken.com/0/public/Trades?pair=${sym}&since=${(ts - 60) * 1e9}`);
+    if (!j || (j.error && j.error.length)) throw new Error(`kraken ${j && j.error}`);
+    const rows = Object.entries(j.result).find(([k]) => k !== "last")[1];
+    const before = rows.filter((r) => Number(r[2]) < ts);
+    if (!before.length) throw new Error("no print");
+    if (Number(j.result.last) / 1e9 < ts && now() - ts < 60) throw new Error("not caught up");
+    const last = before[before.length - 1];
+    return { price: Number(last[0]), sec: Math.floor(Number(last[2])) };
+  },
+  async coinbase(sym, ts) {
+    // newest-first pages of 1,000 trades; walk back until we pass `ts`
+    let url = `https://api.exchange.coinbase.com/products/${sym}/trades?limit=1000`, newestSeen = 0;
+    for (let page = 0; page < 25; page++) {
+      const r = await fetchT(url, { headers: { "user-agent": "flinch-keeper" } });
+      if (!r.ok) throw new Error(`coinbase ${r.status}`);
+      const rows = await r.json();
+      if (!rows.length) break;
+      for (const x of rows) {
+        const t = Date.parse(x.time) / 1000;
+        newestSeen = Math.max(newestSeen, t);
+        if (t < ts) return { price: Number(x.price), sec: Math.floor(t) };
+      }
+      if (newestSeen < ts && now() - ts < 60) throw new Error("not caught up");
+      const after = r.headers.get("cb-after");
+      if (!after) break;
+      url = `https://api.exchange.coinbase.com/products/${sym}/trades?limit=1000&after=${after}`;
+      await sleep(150);
+    }
+    throw new Error("history too deep");
+  },
+};
+
+/** Prices from every venue at second `ts`; venues that fail are left out. */
+async function snapshot(asset, ts) {
+  const out = {};
+  await Promise.all(Object.entries(VENUES[asset]).map(async ([v, sym]) => {
+    try { out[v] = await PRICE_AT[v](sym, ts); } catch (e) { out[v] = { error: String(e.message || e).slice(0, 80) }; }
+  }));
+  return out;
 }
+
+const median = (xs) => { const a = [...xs].sort((x, y) => x - y); const n = a.length; return n % 2 ? a[(n - 1) / 2] : (a[n / 2 - 1] + a[n / 2]) / 2; };
 
 async function usdcOf(conn, owner) {
   try { return Number((await conn.getTokenAccountBalance(getAssociatedTokenAddressSync(USDC_MINT, owner))).value.amount) / 1e6; } catch { return 0; }
@@ -141,6 +200,7 @@ function parseName(name) {
 }
 
 async function main() {
+  for (const a of ASSETS) if (!BINANCE[a] || !VENUES[a]) throw new Error(`unknown asset ${a}`);
   const kp = loadKeypair();
   const conn = new Connection(RPC, "confirmed");
   const client = PmAmmClient.fromProvider(new AnchorProvider(conn, new Wallet(kp), { commitment: "confirmed" }), PROGRAM_ID, USDC_MINT);
@@ -152,10 +212,15 @@ async function main() {
   const failed = {};
   const settled = new Set(); // resolved in this run (the cached list can lag one refresh)
   const claimTries = {}; // pda -> failed recycle attempts
+  const snapTry = {}; // pda -> last start-snapshot attempt
   const STATE = path.join(path.dirname(KEYPAIR), "..", `state-${CLUSTER}.json`);
   let claimed = new Set();
-  try { claimed = new Set(JSON.parse(fs.readFileSync(STATE, "utf8")).claimed || []); } catch {}
-  const saveState = () => fs.writeFileSync(STATE, JSON.stringify({ claimed: [...claimed].slice(-20000) }));
+  let starts = {}; // pda -> venue snapshot at start_ts (taken right after the round opens)
+  try { const st = JSON.parse(fs.readFileSync(STATE, "utf8")); claimed = new Set(st.claimed || []); starts = st.starts || {}; } catch {}
+  const saveState = () => {
+    const keep = Object.fromEntries(Object.entries(starts).slice(-500));
+    fs.writeFileSync(STATE, JSON.stringify({ claimed: [...claimed].slice(-20000), starts: keep }));
+  };
   const DISC = client.program.coder.accounts.memcmp("market");
   const AUTH = { memcmp: { offset: 8, bytes: kp.publicKey.toBase58() } };
 
@@ -173,6 +238,16 @@ async function main() {
     return [...known.values()];
   }
 
+  if (process.env.SNAP_TEST) {
+    // diagnostics: venue prices now and 5 minutes ago (no transactions)
+    for (const a of ASSETS) {
+      const te = now() - 15, tsn = te - 300;
+      const t0 = Date.now(); const s0 = await snapshot(a, tsn); const s1 = await snapshot(a, te);
+      const moves = Object.keys(s0).filter((v) => s0[v].price && s1[v].price).map((v) => [v, ((s1[v].price / s0[v].price - 1) * 100).toFixed(4)]);
+      console.log(a, JSON.stringify({ start: s0, end: s1, moves, median: (median(moves.map((m) => Number(m[1])))).toFixed(4), ms: Date.now() - t0 }));
+    }
+    return;
+  }
   if (process.env.SCAN_ONLY) {
     // diagnostics: print what discovery sees, then exit (no transactions)
     await scan([]); const full = known.size; known.clear();
@@ -216,33 +291,50 @@ async function main() {
         await mine(true);
       }
 
-      // 2) settle expired markets (wait 8 s so the end second is final)
+      // 2) record each round's start snapshot as soon as the venues have it
+      for (const x of list) {
+        const key = x.pda.toBase58();
+        if (x.resolved || starts[key] || t < x.startTs + 3) continue;
+        if (snapTry[key] && t - snapTry[key] < 10) continue;
+        snapTry[key] = t;
+        const snap = await snapshot(x.meta.asset, x.startTs);
+        if (Object.values(snap).filter((v) => v.price).length >= 3) { starts[key] = snap; saveState(); }
+      }
+
+      // 3) settle expired rounds from the median move across venues (wait 8 s so the end second is final)
       for (const x of list) {
         const end = x.endTs;
         const key = x.pda.toBase58();
         if (x.resolved || settled.has(key) || t < end + 8) continue;
         if (failed[key] && t - failed[key] < 30) continue;
         try {
-          const start = x.startTs;
-          const s = await priceAt(x.meta.asset, start);
-          const e = await priceAt(x.meta.asset, end);
-          const move = e.price / s.price - 1;
+          const s0 = starts[key] || (await snapshot(x.meta.asset, x.startTs));
+          const s1 = await snapshot(x.meta.asset, end);
+          const legs = [];
+          for (const v of Object.keys(VENUES[x.meta.asset])) {
+            if (s0[v] && s0[v].price && s1[v] && s1[v].price) legs.push({ v, move: s1[v].price / s0[v].price - 1, a: s0[v], b: s1[v] });
+          }
+          if (legs.length < 3) throw new Error(`only ${legs.length} venues: ${JSON.stringify(s1).slice(0, 160)}`);
+          const move = median(legs.map((l) => l.move));
           const flinch = Math.abs(move) >= x.meta.thrPct / 100;
-          const memo = `flinch:v1|${x.meta.asset}|thr=${x.meta.thrPct}%|src=binance-1s|start=${s.price}@${s.sec}|end=${e.price}@${e.sec}|move=${(move * 100).toFixed(4)}%|${flinch ? "FLINCH" : "FREEZE"}`;
+          const parts = legs.map((l) => `${l.v}=${l.a.price}@${l.a.sec}>${l.b.price}@${l.b.sec}`).join(";");
+          const memo = `flinch:v2|${x.meta.asset}|thr=${x.meta.thrPct}%|median_move=${(move * 100).toFixed(4)}%|${flinch ? "FLINCH" : "FREEZE"}|${parts}`;
           const ix = await client.ix.resolveMarket({ signer: kp.publicKey, market: x.pda, side: flinch ? "yes" : "no" });
           const memoIx = new TransactionInstruction({ programId: MEMO_PROGRAM, keys: [], data: Buffer.from(memo, "utf8") });
           const sig = await client.sendIxs([ix, memoIx]);
           settled.add(key);
           known.set(key, { ...x, resolved: true, winner: flinch ? 1 : 2 });
+          delete starts[key];
+          saveState();
           log(`resolved ${key} ${memo} tx=${sig}`);
           await mine(true);
         } catch (err) {
           failed[key] = t;
-          log(`resolve failed ${key}: ${String(err.message || err).slice(0, 200)}`);
+          log(`resolve failed ${key}: ${String(err.message || err).slice(0, 240)}`);
         }
       }
 
-      // 3) recycle liquidity from resolved markets (LP residuals, then winnings)
+      // 4) recycle liquidity from resolved markets (LP residuals, then winnings)
       for (const x of list) {
         const key = x.pda.toBase58();
         if (!x.resolved || claimed.has(key)) continue;
