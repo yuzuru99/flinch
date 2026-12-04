@@ -1,0 +1,8 @@
+node_modules/
+dist/
+secrets/
+state-*.json
+*.log
+*.tsbuildinfo
+.env*
+.vercel

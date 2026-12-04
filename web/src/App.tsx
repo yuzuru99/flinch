@@ -1,0 +1,554 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useAnchorWallet, useConnection, useWallet } from "@solana/wallet-adapter-react";
+import { WalletMultiButton } from "@solana/wallet-adapter-react-ui";
+import { AnchorProvider } from "@anchor-lang/core";
+import { PmAmmClient, mapAnchorError, type SwapDirection } from "@pm-amm/sdk";
+import { ASSETS, BINANCE, CLUSTER, FAUCET, PROGRAM_ID, USDC_LABEL, USDC_MINT, explorerAddr, explorerTx, type Asset } from "./config";
+import {
+  fetchHoldings,
+  fetchTicks,
+  priceBefore,
+  readClient,
+  scanMarkets,
+  usdcBalance,
+  withAccounts,
+  type FlinchMarket,
+  type Holding,
+  type Tick,
+} from "./lib/data";
+import { marketState, minOutput, quoteSwap } from "./lib/pm";
+import Seismo from "./Seismo";
+
+const nowSec = () => Math.floor(Date.now() / 1000);
+const fmtUsd = (v: number, d = 2) => v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+const fmtPx = (asset: Asset, v: number | null) =>
+  v == null ? "–" : v.toLocaleString("en-US", { minimumFractionDigits: asset === "BTC" ? 1 : 3, maximumFractionDigits: asset === "BTC" ? 1 : 3 });
+const clock = (s: number) => `${Math.floor(Math.max(0, s) / 60)}:${String(Math.max(0, s) % 60).padStart(2, "0")}`;
+const hhmm = (ts: number) => new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+const sideName = (s: Side) => (s === "flinch" ? "Flinch" : "Freeze");
+
+type Side = "flinch" | "freeze";
+type Toast = { kind: "ok" | "err" | "info"; text: string; sig?: string } | null;
+
+export default function App() {
+  const { connection } = useConnection();
+  const wallet = useWallet();
+  const anchorWallet = useAnchorWallet();
+  const reader = useMemo(() => readClient(connection), [connection]);
+  const signer = useMemo(
+    () => (anchorWallet ? PmAmmClient.fromProvider(new AnchorProvider(connection, anchorWallet, { commitment: "confirmed" }), PROGRAM_ID, USDC_MINT) : null),
+    [connection, anchorWallet],
+  );
+
+  const [asset, setAsset] = useState<Asset>(() => {
+    try {
+      const v = localStorage.getItem("flinch.asset");
+      return (ASSETS as readonly string[]).includes(v || "") ? (v as Asset) : "BTC";
+    } catch {
+      return "BTC";
+    }
+  });
+  useEffect(() => {
+    try { localStorage.setItem("flinch.asset", asset); } catch { /* private mode */ }
+  }, [asset]);
+
+  const [markets, setMarkets] = useState<FlinchMarket[]>([]);
+  const marketsRef = useRef(markets);
+  marketsRef.current = markets;
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const [now, setNow] = useState(nowSec());
+  const [ticks, setTicks] = useState<Record<Asset, Tick[]>>({ BTC: [], SOL: [] });
+  const [usdc, setUsdc] = useState<number | null>(null);
+  const [sol, setSol] = useState<number | null>(null);
+  const [holdings, setHoldings] = useState<Holding[]>([]);
+  const [pool, setPool] = useState<Record<string, number>>({});
+  const [toast, setToast] = useState<Toast>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+
+  useEffect(() => {
+    const id = setInterval(() => setNow(nowSec()), 250);
+    return () => clearInterval(id);
+  }, []);
+
+  // keeper markets: whole history once, then only recent rounds every 20 s; live rounds (full account
+  // + pool balance) every 5 s. Merged by address so nothing already seen is dropped.
+  const scannedAll = useRef(false);
+  const merge = useCallback((incoming: FlinchMarket[]) => {
+    setMarkets((prev) => {
+      const map = new Map(prev.map((m) => [m.key, m]));
+      for (const m of incoming) {
+        const old = map.get(m.key);
+        map.set(m.key, { ...old, ...m, acc: m.acc ?? old?.acc });
+      }
+      return [...map.values()].sort((a, b) => b.endTs - a.endTs);
+    });
+  }, []);
+  const refreshLive = useCallback(async () => {
+    const t = nowSec();
+    const live = marketsRef.current.filter((m) => !m.resolved && m.endTs > t - 60);
+    if (!live.length) return;
+    try {
+      merge(await withAccounts(reader, live));
+      const vaults = await connection.getMultipleParsedAccounts(live.map((m) => reader.marketVault(m.pda)));
+      const next: Record<string, number> = {};
+      vaults.value.forEach((v, i) => {
+        const amt = (v?.data as { parsed?: { info?: { tokenAmount?: { uiAmount?: number } } } })?.parsed?.info?.tokenAmount?.uiAmount;
+        if (amt != null) next[live[i].key] = amt;
+      });
+      setPool((p) => ({ ...p, ...next }));
+    } catch { /* next round */ }
+  }, [reader, connection, merge]);
+  const loadAll = useCallback(async () => {
+    try {
+      merge(await scanMarkets(reader, scannedAll.current));
+      scannedAll.current = true;
+      setLoadErr(null);
+      setTimeout(refreshLive, 50);
+    } catch (e) {
+      setLoadErr(String((e as Error).message || e));
+    }
+  }, [reader, merge, refreshLive]);
+  useEffect(() => {
+    loadAll();
+    const id = setInterval(() => { if (!document.hidden) loadAll(); }, 20000);
+    return () => clearInterval(id);
+  }, [loadAll]);
+  useEffect(() => {
+    const id = setInterval(() => { if (!document.hidden) refreshLive(); }, 5000);
+    return () => clearInterval(id);
+  }, [refreshLive]);
+
+  const live = useMemo(() => {
+    const out = {} as Record<Asset, FlinchMarket | undefined>;
+    for (const a of ASSETS) out[a] = markets.filter((m) => m.asset === a && !m.resolved && m.endTs > now).sort((x, y) => y.startTs - x.startTs)[0];
+    return out;
+  }, [markets, now]);
+  const cur = live[asset];
+  const ofAsset = useMemo(() => markets.filter((m) => m.asset === asset), [markets, asset]);
+  const closed = useMemo(() => ofAsset.filter((m) => m.endTs <= now).sort((x, y) => y.endTs - x.endTs), [ofAsset, now]);
+  const settled = closed.filter((m) => m.winner);
+  const roundNo = cur ? ofAsset.filter((m) => m.startTs <= cur.startTs).length : null;
+
+  // reference price ticks for the selected asset (poll 1 s)
+  const tickRef = useRef(ticks);
+  tickRef.current = ticks;
+  useEffect(() => {
+    let stop = false;
+    const run = async () => {
+      if (document.hidden) return;
+      const have = tickRef.current[asset];
+      const since = have.length ? have[have.length - 1].t : nowSec() - 420;
+      try {
+        const add = await fetchTicks(asset, since);
+        if (stop) return;
+        setTicks((prev) => {
+          const base = prev[asset].filter((x) => x.t < (add[0]?.t ?? Infinity));
+          return { ...prev, [asset]: [...base, ...add].filter((x) => x.t > nowSec() - 900) };
+        });
+      } catch { /* keep last */ }
+    };
+    run();
+    const id = setInterval(run, 1000);
+    return () => { stop = true; clearInterval(id); };
+  }, [asset]);
+
+  // wallet balances and positions
+  const loadWallet = useCallback(async () => {
+    if (!wallet.publicKey) { setUsdc(null); setSol(null); setHoldings([]); return; }
+    try {
+      setUsdc(await usdcBalance(connection, wallet.publicKey));
+      setSol((await connection.getBalance(wallet.publicKey)) / 1e9);
+      setHoldings(await fetchHoldings(connection, reader, wallet.publicKey, marketsRef.current));
+    } catch { /* retry next round */ }
+  }, [wallet.publicKey, connection, reader]);
+  useEffect(() => {
+    loadWallet();
+    const id = setInterval(() => { if (!document.hidden) loadWallet(); }, 12000);
+    return () => clearInterval(id);
+  }, [loadWallet]);
+  const haveMarkets = markets.length > 0;
+  useEffect(() => { if (haveMarkets) loadWallet(); }, [haveMarkets, loadWallet]);
+
+  const tk = ticks[asset];
+  const startPx = cur ? priceBefore(tk, cur.startTs) : null;
+  const lastPx = tk.length ? tk[tk.length - 1].p : null;
+  const move = startPx && lastPx ? lastPx / startPx - 1 : null;
+  const outside = move != null && cur ? Math.abs(move) >= cur.thrPct / 100 : false;
+  const pFlinch = cur?.acc ? marketState(cur.acc, now).price : null;
+  const fair = cur && startPx && lastPx ? fairFlinch(tk, lastPx / startPx - 1, cur.thrPct / 100, cur.endTs - now) : null;
+  const curHold = cur ? holdings.find((h) => h.market.pda.equals(cur.pda)) : undefined;
+
+  useEffect(() => {
+    if (!toast || toast.kind === "info") return;
+    const id = setTimeout(() => setToast(null), toast.kind === "ok" ? 8000 : 14000);
+    return () => clearTimeout(id);
+  }, [toast]);
+
+  async function act(label: string, fn: () => Promise<string>) {
+    setBusy(label);
+    setToast({ kind: "info", text: `${label}… confirm in your wallet` });
+    try {
+      const sig = await fn();
+      setToast({ kind: "ok", text: `${label}: done`, sig });
+      setTimeout(() => { loadAll(); loadWallet(); }, 1500);
+    } catch (e) {
+      const mapped = (() => { try { const m = mapAnchorError(e); return m ? `${m.name}${m.msg ? `: ${m.msg}` : ""}` : null; } catch { return null; } })();
+      setToast({ kind: "err", text: `${label} failed: ${(mapped || String((e as Error).message || e)).slice(0, 160)}` });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function trade(mode: "buy" | "sell", side: Side, amountRaw: number, market: FlinchMarket) {
+    if (!signer) return;
+    const m = await reader.fetchMarket(market.pda);
+    if (!m) return;
+    const dir: SwapDirection = mode === "buy" ? (side === "flinch" ? "usdcToYes" : "usdcToNo") : side === "flinch" ? "yesToUsdc" : "noToUsdc";
+    const q = quoteSwap(m, dir, amountRaw);
+    const label = mode === "buy" ? `Buy ${sideName(side)} for ${fmtUsd(amountRaw / 1e6)} ${USDC_LABEL}` : `Sell ${fmtUsd(amountRaw / 1e6)} ${sideName(side)}`;
+    await act(label, () => signer.send.swap(market.pda, dir, amountRaw, minOutput(q, 150)));
+  }
+
+  async function claim(h: Holding) {
+    if (!signer) return;
+    await act("Claim winnings", () => signer.send.claimWinnings(h.market.pda));
+  }
+
+  async function faucet() {
+    if (!FAUCET || !wallet.publicKey) return;
+    setBusy("faucet");
+    try {
+      const r = await fetch(FAUCET, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ wallet: wallet.publicKey.toBase58() }) });
+      const b = await r.json();
+      if (!r.ok) throw new Error(b.error || `faucet ${r.status}`);
+      setToast({ kind: "ok", text: `1,000 ${USDC_LABEL} on the way${b.sol ? ` + ${b.sol} SOL` : ""}`, sig: b.signature });
+      setTimeout(loadWallet, 2500);
+    } catch (e) {
+      setToast({ kind: "err", text: String((e as Error).message || e) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const openH = holdings.filter((h) => !h.market.resolved);
+  const wonH = holdings.filter((h) => h.market.resolved && ((h.market.winner === "flinch" && h.flinch > 0) || (h.market.winner === "freeze" && h.freeze > 0)));
+  const flinchRate = settled.length ? settled.filter((m) => m.winner === "flinch").length / settled.length : null;
+
+  return (
+    <div className="page">
+      <header className="top">
+        <a className="brand" href="#" aria-label="Flinch home">
+          <Glyph />
+          <span>flinch</span>
+        </a>
+        <span className={`net ${CLUSTER}`}>{CLUSTER === "devnet" ? "Devnet" : "Mainnet"}</span>
+        <div className="grow" />
+        {wallet.publicKey && usdc != null && (
+          <span className="bal">
+            {fmtUsd(usdc)} <small>{USDC_LABEL}</small>
+          </span>
+        )}
+        {FAUCET && wallet.publicKey && (
+          <button className="ghost" onClick={faucet} disabled={busy === "faucet"}>
+            Get test {USDC_LABEL}
+          </button>
+        )}
+        <WalletMultiButton />
+      </header>
+
+      <nav className="assets" aria-label="Market">
+        {ASSETS.map((a) => (
+          <button key={a} className={a === asset ? "on" : ""} onClick={() => setAsset(a)} aria-pressed={a === asset}>
+            <span className={`coin ${a.toLowerCase()}`} aria-hidden="true">{a[0]}</span>
+            {a}
+            <small>{live[a] ? clock(live[a]!.endTs - now) : "next soon"}</small>
+          </button>
+        ))}
+      </nav>
+
+      <div className="layout">
+          <section className="market">
+            <div className="mhead">
+              <div>
+                <p className="kicker">
+                  {asset}/USD · 5-minute round{roundNo ? ` ${roundNo}` : ""}
+                </p>
+                <h1>
+                  {cur ? (
+                    <>
+                      Will {asset} move <b>{cur.thrPct.toFixed(3)}%</b> either way before {hhmm(cur.endTs)}?
+                    </>
+                  ) : (
+                    <>The next {asset} round opens in a moment.</>
+                  )}
+                </h1>
+              </div>
+              <div className="timer" aria-live="off">
+                <span>{cur ? clock(cur.endTs - now) : "–:––"}</span>
+                <small>to settle</small>
+              </div>
+            </div>
+
+            <div className="odds">
+              <div className="prob">
+                <b>{pFlinch == null ? "–" : `${Math.round(pFlinch * 100)}%`}</b>
+                <span>pool odds of a flinch</span>
+              </div>
+              <div className="fair">
+                <b>{fair == null ? "–" : `${Math.round(fair * 100)}%`}</b>
+                <span>fair odds right now</span>
+              </div>
+              <div className={`now ${outside ? "fl" : "fz"}`}>
+                <b>{move == null ? "–" : `${move >= 0 ? "+" : "−"}${Math.abs(move * 100).toFixed(3)}%`}</b>
+                <span>{move == null ? "waiting for prices" : outside ? "move so far: flinching" : "move so far: frozen"}</span>
+              </div>
+            </div>
+
+            <Seismo ticks={tk} startTs={cur?.startTs ?? null} endTs={cur?.endTs ?? null} startPx={startPx} thr={cur ? cur.thrPct / 100 : null} now={now} />
+
+            <dl className="meta">
+              <div><dt>Start price</dt><dd>{fmtPx(asset, startPx)}</dd></div>
+              <div><dt>Last price</dt><dd>{fmtPx(asset, lastPx)}</dd></div>
+              <div><dt>Pool</dt><dd>{cur && pool[cur.key] != null ? `${fmtUsd(pool[cur.key], 0)} ${USDC_LABEL}` : "–"}</dd></div>
+              <div><dt>Flinch hit rate</dt><dd>{flinchRate == null ? "–" : `${Math.round(flinchRate * 100)}% of ${settled.length}`}</dd></div>
+            </dl>
+          </section>
+
+          <section className="card rounds">
+            <h2>Last rounds</h2>
+            {closed.length === 0 ? (
+              <p className="muted">No finished {asset} rounds yet.</p>
+            ) : (
+              <ol className="tape">
+                {closed.slice(0, 18).map((m) => (
+                  <li key={m.pda.toBase58()} className={m.winner ?? "pending"}>
+                    <a href={explorerAddr(m.pda.toBase58())} target="_blank" rel="noreferrer" title={`±${m.thrPct.toFixed(3)}% · open on Solana Explorer`}>
+                      <span>{m.winner === "flinch" ? "Flinch" : m.winner === "freeze" ? "Freeze" : "Settling"}</span>
+                      <small>{hhmm(m.endTs)}</small>
+                    </a>
+                  </li>
+                ))}
+              </ol>
+            )}
+          </section>
+
+          <section className="card rules">
+            <h2>Rules</h2>
+            <p>
+              Resolves <b className="fl">Flinch</b> if {asset} ends the round at least the stated percentage above or below where it started; otherwise <b className="fz">Freeze</b>. Start and end prices are the last Binance {BINANCE[asset]} spot trade before the round's first and last second (public one-second klines).
+            </p>
+            <p>
+              The line is set when the round opens, so both sides start near 50%: 0.59 × the EWMA of one-minute volatility × √5. On 30 days the rule had never seen, Flinch won 50.8% of rounds. Settlement runs automatically about ten seconds after the deadline, and the settle transaction records both prices in a memo so anyone can check them. Each winning share pays 1 {USDC_LABEL}.
+            </p>
+          </section>
+
+        <aside className="side">
+          <Ticket
+            key={cur?.pda.toBase58() ?? "none"}
+            market={cur}
+            pFlinch={pFlinch}
+            hold={curHold}
+            connected={!!wallet.publicKey}
+            usdc={usdc}
+            lowSol={sol != null && sol < 0.01}
+            busy={!!busy}
+            onTrade={trade}
+          />
+
+          {wallet.publicKey && (openH.length > 0 || wonH.length > 0) && (
+            <section className="card">
+              <h2>Your positions</h2>
+              <ul className="pos">
+                {wonH.map((h) => (
+                  <li key={h.market.pda.toBase58()} className="won">
+                    <div>
+                      <b>{h.market.asset} · {hhmm(h.market.endTs)}</b>
+                      <span>Won {fmtUsd((h.market.winner === "flinch" ? h.flinch : h.freeze) / 1e6)} {USDC_LABEL}</span>
+                    </div>
+                    <button className="go" disabled={!!busy} onClick={() => claim(h)}>Claim</button>
+                  </li>
+                ))}
+                {openH.map((h) => (
+                  <li key={h.market.pda.toBase58()}>
+                    <div>
+                      <b>{h.market.asset} · {hhmm(h.market.endTs)}</b>
+                      <span>
+                        {h.flinch > 0 && <em className="fl">{fmtUsd(h.flinch / 1e6)} Flinch</em>}
+                        {h.flinch > 0 && h.freeze > 0 && " · "}
+                        {h.freeze > 0 && <em className="fz">{fmtUsd(h.freeze / 1e6)} Freeze</em>}
+                      </span>
+                    </div>
+                    <small className="muted">{h.market.endTs > now ? `${clock(h.market.endTs - now)} left` : "settling…"}</small>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+        </aside>
+      </div>
+
+      <footer>
+        <span>
+          Flinch runs on the <a href="https://predict-pm-amm.dev" target="_blank" rel="noreferrer">pm-AMM</a> by PREDICT · program{" "}
+          <a href={explorerAddr(PROGRAM_ID.toBase58())} target="_blank" rel="noreferrer">GV1F…N16y</a> · <a href="https://github.com/yuzuru99/flinch" target="_blank" rel="noreferrer">source</a>
+        </span>
+        {loadErr && <span className="err">RPC: {loadErr.slice(0, 80)}</span>}
+      </footer>
+
+      {toast && (
+        <div className={`toast ${toast.kind}`} role="status" onClick={() => setToast(null)}>
+          <span>{toast.text}</span>
+          {toast.sig && (
+            <a href={explorerTx(toast.sig)} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>
+              View transaction
+            </a>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Ticket(props: {
+  market: FlinchMarket | undefined;
+  pFlinch: number | null;
+  hold: Holding | undefined;
+  connected: boolean;
+  usdc: number | null;
+  lowSol: boolean;
+  busy: boolean;
+  onTrade: (mode: "buy" | "sell", side: Side, amountRaw: number, market: FlinchMarket) => void;
+}) {
+  const { market, pFlinch, hold, connected, usdc, lowSol, busy, onTrade } = props;
+  const [mode, setMode] = useState<"buy" | "sell">("buy");
+  const [side, setSide] = useState<Side>("flinch");
+  const [amount, setAmount] = useState("10");
+  const amt = Number(amount);
+  const owned = hold ? (side === "flinch" ? hold.flinch : hold.freeze) / 1e6 : 0;
+  const closing = !market || market.endTs - nowSec() < 5;
+
+  const q = (() => {
+    if (!market?.acc || !(amt > 0) || closing) return null;
+    const dir: SwapDirection = mode === "buy" ? (side === "flinch" ? "usdcToYes" : "usdcToNo") : side === "flinch" ? "yesToUsdc" : "noToUsdc";
+    try { return quoteSwap(market.acc, dir, Math.floor(amt * 1e6)); } catch { return null; }
+  })();
+  const out = q ? q.out / 1e6 : null;
+  const limit = mode === "buy" ? usdc : owned;
+  const tooMuch = limit != null && amt > limit + 1e-9;
+  const price = (s: Side) => (pFlinch == null ? "–" : `${Math.round((s === "flinch" ? pFlinch : 1 - pFlinch) * 100)}¢`);
+
+  let cta = mode === "buy" ? `Buy ${sideName(side)}` : `Sell ${sideName(side)}`;
+  if (!market) cta = "Waiting for the next round";
+  else if (closing) cta = "Round is closing";
+  else if (tooMuch) cta = mode === "buy" ? `Not enough ${USDC_LABEL}` : `You hold ${fmtUsd(owned)} ${sideName(side)}`;
+
+  return (
+    <section className="ticket">
+      <div className="modes" role="tablist" aria-label="Order type">
+        {(["buy", "sell"] as const).map((m) => (
+          <button key={m} role="tab" aria-selected={mode === m} className={mode === m ? "on" : ""} onClick={() => { setMode(m); if (m === "sell") setAmount(owned > 0 ? String(Math.floor(owned * 100) / 100) : ""); else setAmount("10"); }}>
+            {m === "buy" ? "Buy" : "Sell"}
+          </button>
+        ))}
+      </div>
+      <div className="outcomes" role="radiogroup" aria-label="Outcome">
+        {(["flinch", "freeze"] as const).map((s) => (
+          <button key={s} role="radio" aria-checked={side === s} className={`oc ${s} ${side === s ? "on" : ""}`} onClick={() => { setSide(s); if (mode === "sell") { const o = hold ? (s === "flinch" ? hold.flinch : hold.freeze) / 1e6 : 0; setAmount(o > 0 ? String(Math.floor(o * 100) / 100) : ""); } }}>
+            <span>{sideName(s)}</span>
+            <b>{price(s)}</b>
+          </button>
+        ))}
+      </div>
+      <label htmlFor="amt" className="lab">
+        <span>{mode === "buy" ? "Amount" : "Shares"}</span>
+        {limit != null && connected && (
+          <button className="max" onClick={() => setAmount(String(Math.floor(limit * 100) / 100))}>
+            {mode === "buy" ? `Balance ${fmtUsd(limit)}` : `Held ${fmtUsd(limit)}`}
+          </button>
+        )}
+      </label>
+      <div className="amt">
+        <input id="amt" inputMode="decimal" value={amount} placeholder="0" onChange={(e) => setAmount(e.target.value.replace(/[^0-9.]/g, ""))} />
+        <span>{mode === "buy" ? USDC_LABEL : "shares"}</span>
+      </div>
+      {mode === "buy" && (
+        <div className="chips">
+          {[5, 10, 25, 50].map((v) => (
+            <button key={v} className="chip" onClick={() => setAmount(String(v))}>+{v}</button>
+          ))}
+        </div>
+      )}
+      <div className="payout">
+        {mode === "buy" ? (
+          <>
+            <span>To win</span>
+            <b className={side === "flinch" ? "fl" : "fz"}>{out == null ? "–" : `${fmtUsd(out)} ${USDC_LABEL}`}</b>
+            <small>{out && amt ? `${fmtUsd(out)} shares at ${Math.round((amt / out) * 100)}¢ average, after the 2% pool fee and price impact.` : "Each winning share pays 1."}</small>
+          </>
+        ) : (
+          <>
+            <span>You receive</span>
+            <b>{out == null ? "–" : `${fmtUsd(out)} ${USDC_LABEL}`}</b>
+            <small>Sell back to the pool any time before the deadline.</small>
+          </>
+        )}
+      </div>
+      {connected && lowSol && (
+        <p className="warn">
+          Your wallet needs a little {CLUSTER === "devnet" ? "devnet " : ""}SOL for network fees (about 0.01).{" "}
+          {CLUSTER === "devnet" && <a href="https://faucet.solana.com" target="_blank" rel="noreferrer">Get some free</a>}
+        </p>
+      )}
+      {connected ? (
+        <button
+          className={`cta ${side}`}
+          disabled={!market || closing || !(amt > 0) || tooMuch || busy || !q}
+          onClick={() => {
+            if (!market) return;
+            const exact = hold ? (side === "flinch" ? hold.flinch : hold.freeze) : 0;
+            // "sell all" sends the exact raw balance so no dust is left behind
+            const raw = mode === "sell" && exact > 0 && amt >= Math.floor(owned * 100) / 100 ? exact : Math.floor(amt * 1e6);
+            onTrade(mode, side, raw, market);
+          }}
+        >
+          {cta}
+        </button>
+      ) : (
+        <WalletMultiButton>Connect wallet to trade</WalletMultiButton>
+      )}
+    </section>
+  );
+}
+
+const normCdf = (x: number) => {
+  // Abramowitz–Stegun 7.1.26
+  const t = 1 / (1 + 0.3275911 * Math.abs(x) / Math.SQRT2);
+  const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-(x * x) / 2);
+  return x >= 0 ? (1 + y) / 2 : (1 - y) / 2;
+};
+
+/** P(|final move| >= thr) given the move so far, seconds left and recent one-second volatility. */
+function fairFlinch(ticks: Tick[], moveNow: number, thr: number, secsLeft: number): number | null {
+  if (secsLeft <= 0) return Math.abs(moveNow) >= thr ? 1 : 0;
+  const recent = ticks.slice(-600);
+  if (recent.length < 120) return null;
+  let ss = 0, n = 0;
+  for (let i = 1; i < recent.length; i++) {
+    const dt = recent[i].t - recent[i - 1].t;
+    if (dt <= 0) continue;
+    const r = Math.log(recent[i].p / recent[i - 1].p);
+    ss += (r * r) / dt; n++;
+  }
+  if (!n) return null;
+  const sd = Math.sqrt((ss / n) * secsLeft);
+  if (!(sd > 0)) return null;
+  return normCdf((-thr - moveNow) / sd) + 1 - normCdf((thr - moveNow) / sd);
+}
+
+function Glyph() {
+  return (
+    <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true">
+      <path d="M1 11h5l2-6 3 12 3-9 2 3h5" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
