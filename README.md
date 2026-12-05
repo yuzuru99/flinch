@@ -30,7 +30,7 @@ Flinch makes that one thing something you can bet on with a friend, with no opti
 
 **Don't trust the resolver, check it.** "Verify it yourself" on a settled bet makes the viewer's browser ask Binance, OKX, Coinbase and Kraken directly for the seconds in the memo ([`web/src/lib/verify.ts`](web/src/lib/verify.ts)): each venue's 1-second candle or last trade must match the memo's price (Coinbase, which has no per-second history, must have it inside that minute's range), then the median and the outcome are recomputed and compared with the chain.
 
-**Who pays for what.** Players fund every pot. The creator's deposit pays the bet's Solana rent; the 1% fee on stakes goes to the resolver's wallet. Flinch never seeds liquidity, tops up a pool or runs a faucet on mainnet, and the same program and code run on devnet and mainnet (the pm-AMM's devnet and mainnet bytecode are identical).
+**Who pays for what.** Players fund every pot. Each bet costs about 0.032 SOL of Solana rent that the pm-AMM never returns (85% of it is the two Metaplex metadata accounts the launch creates for the YES/NO tokens; their update authority is the market PDA, so no one outside the program can close or shrink them). Flinch keeps that cost as low as it can from outside the program: the creator's 0.03 SOL deposit pays the launch; in a 1v1 the invited player pays the creator back half (0.015 SOL) in the same transaction that accepts; after settlement Flinch sends the creator half of the app fees that bet actually paid, in SOL, up to the whole deposit (`flinch:rent-rebate` memo), so bets of about $340 or more cost no rent at all; and the bet form points to an open bet with the same coin and window, which a new player can join without any deposit. Flinch never pays out more than a bet brought in, never seeds liquidity and never runs a faucet on mainnet; the same program and code run on devnet and mainnet (the pm-AMM's devnet and mainnet bytecode are identical).
 
 ## Why the pm-AMM
 
@@ -81,7 +81,7 @@ Everything in this repository (resolver, web app, calibration) was written for t
 ## Honest limits
 
 - **The resolver is trusted to report, not to hold money.** It can't take stakes, and a wrong result would be visible in its own memo against public exchange data. A signed oracle (Pyth Pro, Switchboard) can be added as a fifth leg; anyone can also run their own resolver and set it on their own vaults.
-- **Each bet costs ~0.032 SOL of rent** (vault + market) that the pm-AMM doesn't return. The creator's 0.03 SOL deposit covers it, which makes very small bets relatively expensive.
+- **Each bet costs ~0.032 SOL of rent** (vault + market) that the pm-AMM doesn't return. The split, the rebate and joining open bets bring a player's share down (a 1v1 at 40 a side: creator about 0.008 SOL, opponent 0.015), but small bets stay relatively expensive until the pm-AMM can close a settled market's accounts or launch a bet without token metadata; that is our main request to PREDICT.
 - **Move bets only.** "Above/below a price" bets would need one reference price across venues that quote USD and USDT (about 0.2% apart); a move is the same on all four, so v2 only offers moves.
 - **The deposit passes through the resolver's wallet** for the minutes until launch; if the bet can't start it is sent back with a memo.
 
