@@ -8,7 +8,7 @@ import { creak, shatter } from "./lib/sfx";
  * creaks when the price gets close, and the sheet shatters where the price breaks through.
  * Runs at display rate with a locally interpolated clock so the pen glides instead of stepping.
  */
-type Props = { ticks: Tick[]; startTs: number | null; endTs: number | null; startPx: number | null; thr: number | null; now: number };
+type Props = { ticks: Tick[]; startTs: number | null; endTs: number | null; closeTs?: number | null; startPx: number | null; thr: number | null; now: number };
 
 type Shard = { x: number; y: number; vx: number; vy: number; r: number; a: number; va: number; born: number; pts: number[] };
 type Impact = { x: number; y: number; up: boolean; born: number; t: number };
@@ -47,7 +47,7 @@ export default function IceChart(props: Props) {
 
     const draw = (ts: number) => {
       raf = requestAnimationFrame(draw);
-      const { ticks, startTs, endTs, startPx, thr } = live.current;
+      const { ticks, startTs, endTs, closeTs, startPx, thr } = live.current;
       if (live.current.now !== propNow) {
         const d = live.current.now - propNow, dt = (ts - propAt) / 1000;
         if (d > 0 && dt > 0.05 && d < 30) speed = speed * 0.6 + Math.min(40, d / dt) * 0.4;
@@ -373,6 +373,22 @@ export default function IceChart(props: Props) {
         g.fillText(`−${(thr! * 100).toFixed(3)}%`, x1 - 66, yD + 18);
         g.strokeStyle = col("--ink"); g.lineWidth = 1.5; g.beginPath(); g.moveTo(x0, T); g.lineTo(x0, H - B); g.stroke();
         g.fillStyle = col("--muted"); g.font = "13px Archivo, sans-serif"; g.fillText("start", x0 + 5, H - B - 4);
+        // entry cutoff: the last stretch of the round is locked (no buying or selling)
+        if (closeTs != null && closeTs < t1) {
+          const xc = X(closeTs);
+          g.save();
+          g.beginPath(); g.rect(xc, yU, x1 - xc, yD - yU); g.clip();
+          g.fillStyle = dark ? "rgba(0,0,0,0.22)" : "rgba(27,31,25,0.06)"; g.fillRect(xc, yU, x1 - xc, yD - yU);
+          g.strokeStyle = dark ? "rgba(227,233,223,0.13)" : "rgba(27,31,25,0.14)"; g.lineWidth = 1;
+          for (let x = xc - (yD - yU); x < x1; x += 9) { g.beginPath(); g.moveTo(x, yD); g.lineTo(x + (yD - yU), yU); g.stroke(); }
+          g.restore();
+          g.strokeStyle = col("--ink"); g.lineWidth = 1.5; g.setLineDash([5, 4]);
+          g.beginPath(); g.moveTo(xc + 0.5, T); g.lineTo(xc + 0.5, H - B); g.stroke(); g.setLineDash([]);
+          g.fillStyle = col("--muted"); g.font = "13px Archivo, sans-serif";
+          const lbl = now >= closeTs ? "entries closed" : "entries close";
+          const w = g.measureText(lbl).width;
+          g.fillText(lbl, xc - w - 5 > x0 + 50 ? xc - w - 5 : xc + 5, H - B - 4);
+        }
       }
 
       // pen arm + tip

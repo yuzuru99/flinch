@@ -11,14 +11,20 @@ export interface FlinchMarket {
   thrPct: number; // 0.123 means 0.123 %
   minutes: number;
   startTs: number;
+  /** When the round is measured and settled (on-chain end_ts + lock). */
   endTs: number;
+  /** Entries close: the market's on-chain end_ts, after which the pm-AMM rejects every swap. */
+  closeTs: number;
+  /** Seconds between the entry cutoff and the end of the round (0 for rounds made before the lock). */
+  lock: number;
   resolved: boolean;
   winner: "flinch" | "freeze" | null;
   /** Full on-chain account; loaded only for live rounds (needed for prices and quotes). */
   acc?: MarketAccount;
 }
 
-const NAME_RE = /^Flinch ([A-Z]+) ([0-9.]+)% (\d+)m$/;
+// "Flinch BTC 0.123% 6m L60": a 6-minute round whose entries close 60 s before the end
+const NAME_RE = /^Flinch ([A-Z]+) ([0-9.]+)% (\d+)m(?: L(\d+))?$/;
 
 export function readClient(conn: Connection) {
   return PmAmmClient.readOnly(conn, PROGRAM_ID, USDC_MINT);
@@ -27,7 +33,7 @@ export function readClient(conn: Connection) {
 function parse(name: string) {
   const m = NAME_RE.exec(name);
   if (!m || !(ASSETS as readonly string[]).includes(m[1])) return null;
-  return { asset: m[1] as Asset, thrPct: Number(m[2]), minutes: Number(m[3]) };
+  return { asset: m[1] as Asset, thrPct: Number(m[2]), minutes: Number(m[3]), lock: Number(m[4] || 0) };
 }
 
 // ---------- discovery: a 203-byte slice of each keeper market instead of whole accounts ----------
@@ -46,7 +52,8 @@ function fromSlice(pda: PublicKey, d: Uint8Array): FlinchMarket | null {
     key: pda.toBase58(),
     ...meta,
     startTs: Number(dv.getBigInt64(0, true)),
-    endTs: Number(dv.getBigInt64(8, true)),
+    closeTs: Number(dv.getBigInt64(8, true)),
+    endTs: Number(dv.getBigInt64(8, true)) + meta.lock,
     resolved: d[136] === 1,
     winner: winnerOf(d[137]),
   };
@@ -91,7 +98,7 @@ export async function withAccounts(client: PmAmmClient, list: FlinchMarket[]): P
   return list.map((m, i) => {
     const acc = accs[i];
     if (!acc) return m;
-    return { ...m, acc, resolved: acc.resolved, winner: winnerOf(acc.winningSide), startTs: acc.startTs.toNumber(), endTs: acc.endTs.toNumber() };
+    return { ...m, acc, resolved: acc.resolved, winner: winnerOf(acc.winningSide), startTs: acc.startTs.toNumber(), closeTs: acc.endTs.toNumber(), endTs: acc.endTs.toNumber() + m.lock };
   });
 }
 

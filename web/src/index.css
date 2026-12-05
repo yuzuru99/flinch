@@ -109,6 +109,8 @@ button:disabled { cursor: not-allowed; opacity: 0.5; }
 
 .qrow { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 24px; align-items: end; margin-top: 14px; }
 .qrow h1 { margin: 0; font: 800 clamp(30px, 5vw, 56px)/0.98 var(--disp); letter-spacing: -0.005em; max-width: 20ch; text-wrap: balance; }
+.counter small { display: block; margin-top: 8px; text-align: right; font: 600 15px var(--sans); color: var(--muted); font-variant-numeric: tabular-nums; }
+.counter small.shut { color: var(--ink); }
 .counter span { display: block; font: 900 clamp(64px, 11vw, 132px)/0.8 var(--disp); font-variant-numeric: tabular-nums; letter-spacing: -0.02em; color: var(--flinch); }
 
 .strip { position: relative; overflow: hidden; margin: 18px -12px 0; border-top: 1.5px solid var(--ink); border-bottom: 1.5px solid var(--ink); }
@@ -202,10 +204,12 @@ button:disabled { cursor: not-allowed; opacity: 0.5; }
 .pos li em { font-style: normal; }
 .pos .acts { display: flex; align-items: center; gap: 12px; }
 .share { font-size: 14px; text-underline-offset: 3px; }
+.exit { background: transparent; color: var(--ink); border: 1.5px solid var(--ink); border-radius: 2px; padding: 4px 12px; font: 700 16px var(--disp); cursor: pointer; white-space: nowrap; }
+.exit:disabled { opacity: .5; }
 .claim { background: var(--ink); color: var(--paper); border: 0; border-radius: 2px; padding: 6px 14px; font: 800 17px var(--disp); }
 
 .rules { margin-top: 40px; }
-.rules .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; }
+.rules .cols { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 28px; }
 .rules p { margin: 6px 0 0; font-size: 15px; color: var(--muted); max-width: 64ch; }
 .rules p .fl, .rules p .fz { font-weight: 700; }
 

@@ -28,6 +28,7 @@ const fmtUsd = (v: number, d = 2) => v.toLocaleString("en-US", { minimumFraction
 const fmtPx = (asset: Asset, v: number | null) =>
   v == null ? "–" : v.toLocaleString("en-US", { minimumFractionDigits: asset === "BTC" ? 1 : 3, maximumFractionDigits: asset === "BTC" ? 1 : 3 });
 const clock = (s: number) => `${Math.floor(Math.max(0, s) / 60)}:${String(Math.max(0, s) % 60).padStart(2, "0")}`;
+const hhmms = (ts: number) => new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 const hhmm = (ts: number) => new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
 const sideName = (s: Side) => (s === "flinch" ? "Flinch" : "Freeze");
 
@@ -37,7 +38,7 @@ const SITE = "https://flinch-taupe.vercel.app";
 function shareUrl(h: Holding) {
   const won = (h.market.winner === "flinch" ? h.flinch : h.freeze) / 1e6;
   const verb = h.market.winner === "flinch" ? "flinched" : "froze";
-  const text = `Called it on Flinch: ${h.market.asset} ${verb} in the ${hhmm(h.market.endTs)} round (line ±${h.market.thrPct.toFixed(3)}%). Won ${fmtUsd(won)} test USDC.\n\nA new five-minute volatility market on Solana every round, priced by the pm-AMM:`;
+  const text = `Called it on Flinch: ${h.market.asset} ${verb} in the ${hhmm(h.market.endTs)} round (line ±${h.market.thrPct.toFixed(3)}%). Won ${fmtUsd(won)} test USDC.\n\nA new volatility round on Solana every few minutes, priced by the pm-AMM:`;
   return `https://x.com/intent/post?text=${encodeURIComponent(text)}&url=${encodeURIComponent(SITE)}`;
 }
 type Toast = { kind: "ok" | "err" | "info"; text: string; sig?: string } | null;
@@ -244,6 +245,26 @@ export default function App() {
     await act(label, () => signer.send.swap(market.pda, dir, amountRaw, minOutput(q, 150)));
   }
 
+  /** Sell a whole position back to the pool before entries close (usually at a loss vs. holding to the end). */
+  async function exit(h: Holding) {
+    if (!signer) return;
+    for (const side of ["flinch", "freeze"] as Side[]) {
+      const raw = side === "flinch" ? h.flinch : h.freeze;
+      if (raw > 0) await trade("sell", side, raw, h.market);
+    }
+  }
+  /** What the pool would pay right now for a whole position (null when it can't trade). */
+  function exitValue(h: Holding): number | null {
+    const acc = markets.find((m) => m.pda.equals(h.market.pda))?.acc;
+    if (!acc || now >= h.market.closeTs) return null;
+    try {
+      let v = 0;
+      if (h.flinch > 0) v += quoteSwap(acc, "yesToUsdc", h.flinch).out;
+      if (h.freeze > 0) v += quoteSwap(acc, "noToUsdc", h.freeze).out;
+      return v / 1e6;
+    } catch { return null; }
+  }
+
   async function claim(h: Holding) {
     if (!signer) return;
     await act("Claim winnings", () => signer.send.claimWinnings(h.market.pda));
@@ -274,7 +295,7 @@ export default function App() {
       <header className="top">
         <a className="brand" href="#" aria-label="Flinch home">
           <span className="word">flinch</span>
-          <span className="tag">five-minute volatility markets</span>
+          <span className="tag">six-minute volatility markets</span>
         </a>
         <span className={`stamp ${CLUSTER}`}>{CLUSTER === "devnet" ? "devnet" : "mainnet"}</span>
         <nav className="pages" aria-label="Pages">
@@ -331,11 +352,16 @@ export default function App() {
             </h1>
             <div className="counter" aria-live="off">
               <span>{cur ? clock(cur.endTs - now) : "0:00"}</span>
+              {cur && cur.lock > 0 && (
+                <small className={now >= cur.closeTs ? "shut" : ""}>
+                  {now < cur.closeTs ? `entries close in ${clock(cur.closeTs - now)}` : "entries closed"}
+                </small>
+              )}
             </div>
           </div>
 
           <div className="strip">
-            <IceChart ticks={tk} startTs={shown?.startTs ?? null} endTs={shown?.endTs ?? null} startPx={shownPx} thr={shown ? shown.thrPct / 100 : null} now={now} />
+            <IceChart ticks={tk} startTs={shown?.startTs ?? null} endTs={shown?.endTs ?? null} closeTs={shown && shown.lock > 0 ? shown.closeTs : null} startPx={shownPx} thr={shown ? shown.thrPct / 100 : null} now={now} />
             {stamp && (
               <div className={`verdict ${stamp}`} key={`${justEnded?.startTs}-${stamp}`} aria-live="polite">
                 {stamp === "flinch" ? "Flinched" : stamp === "freeze" ? "Froze" : "Settling…"}
@@ -431,7 +457,17 @@ export default function App() {
                       {h.flinch > 0 && h.freeze > 0 && " + "}
                       {h.freeze > 0 && <em className="fz">{fmtUsd(h.freeze / 1e6)} freeze</em>}
                     </b>
-                    <small className="muted">{h.market.endTs > now ? `${clock(h.market.endTs - now)} left` : "settling"}</small>
+                    {(() => {
+                      const v = exitValue(h);
+                      if (v != null) return (
+                        <span className="acts">
+                          <button className="exit" disabled={!!busy} onClick={() => exit(h)} title="Sell the whole slip back to the pool now">
+                            Exit for {fmtUsd(v)}
+                          </button>
+                        </span>
+                      );
+                      return <small className="muted">{h.market.endTs > now ? (h.market.lock > 0 && now >= h.market.closeTs ? `locked · ${clock(h.market.endTs - now)} left` : `${clock(h.market.endTs - now)} left`) : "settling"}</small>;
+                    })()}
                   </li>
                 ))}
               </ul>
@@ -446,7 +482,10 @@ export default function App() {
               <span className="fl">Flinch</span> wins if {asset} ends the round at least the stated percentage above or below where it started; otherwise <span className="fz">Freeze</span> wins, and each winning share pays 1 {USDC_LABEL}. The move is the median of four exchanges (Binance, OKX, Coinbase, Kraken), each measured from its last trade before the first second to its last trade before the deadline. Three must report, so no single venue decides a round; the chart shows Binance for speed.
             </p>
             <p>
-              The line is drawn when the round opens so both sides start at 50%: 0.59 × one-minute volatility (EWMA, two hours) × √5. On 30 days the rule had never seen, Flinch won 50.8% of rounds. During the round the keeper trades the pool toward the fair odds shown above, up to 1,000 {USDC_LABEL} per round. Settlement lands about ten seconds after the deadline, with every exchange's prices written into the transaction memo.
+              The line is drawn when the round opens so both sides start at 50%: 0.59 × one-minute volatility (EWMA, two hours) × √6, for the six minutes the move is measured over. On 30 days the rule had never seen, Flinch won 50.8% of rounds. During the round the keeper trades the pool toward the fair odds shown above, up to 1,000 {USDC_LABEL} per round. Settlement lands about ten seconds after the deadline, with every exchange's prices written into the transaction memo.
+            </p>
+            <p>
+              Entries close one minute before the end. The market's on-chain deadline is the entry cutoff, so the pm-AMM itself rejects every buy and sell in the last minute and nobody can pile in once the answer is nearly known. Until then you can exit any slip by selling it back to the pool at the current price, minus the 2% fee: take a smaller loss instead of riding a losing side to zero.
             </p>
           </div>
         </section>
@@ -490,7 +529,8 @@ function Ticket(props: {
   const [amount, setAmount] = useState("10");
   const amt = Number(amount);
   const owned = hold ? (side === "flinch" ? hold.flinch : hold.freeze) / 1e6 : 0;
-  const closing = !market || market.endTs - nowSec() < 5;
+  const t = nowSec();
+  const closing = !market || market.closeTs - t < 5;
 
   const q = (() => {
     if (!market?.acc || !(amt > 0) || closing) return null;
@@ -504,7 +544,7 @@ function Ticket(props: {
 
   let cta = mode === "buy" ? `Buy ${sideName(side)}` : `Sell ${sideName(side)}`;
   if (!market) cta = "Waiting for the next round";
-  else if (closing) cta = "Round is closing";
+  else if (closing) cta = market.lock > 0 ? "Entries closed" : "Round is closing";
   else if (tooMuch) cta = mode === "buy" ? `Not enough ${USDC_LABEL}` : `You hold ${fmtUsd(owned)} ${sideName(side)}`;
 
   const key = (s: Side) => (
@@ -554,10 +594,12 @@ function Ticket(props: {
           </div>
         )}
         <p className="slip">
-          {mode === "buy" ? (
+          {market && market.lock > 0 && closing ? (
+            <>Entries closed at {hhmms(market.closeTs)}. The round is measured until {hhmms(market.endTs)}, then the next one opens.</>
+          ) : mode === "buy" ? (
             out == null ? "Each winning share pays 1." : <>Pays <b className={side === "flinch" ? "fl" : "fz"}>{fmtUsd(out)} {USDC_LABEL}</b> if it {side === "flinch" ? "flinches" : "freezes"}. {fmtUsd(out)} shares at {Math.round((amt / out) * 100)}¢, after the 2% fee and price impact.</>
           ) : out == null ? (
-            "Sell back to the pool any time before the deadline."
+            market && market.lock > 0 ? `Sell back to the pool any time until entries close at ${hhmms(market.closeTs)}.` : "Sell back to the pool any time before the deadline."
           ) : (
             <>You receive <b>{fmtUsd(out)} {USDC_LABEL}</b> now.</>
           )}

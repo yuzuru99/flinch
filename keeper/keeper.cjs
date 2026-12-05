@@ -1,12 +1,13 @@
 // Flinch keeper — opens rolling volatility markets on the pm-AMM and settles them automatically.
 //
-//   Each market asks: "Does <ASSET> move at least <thr>% (up OR down) within the next 5 minutes?"
+//   Each market asks: "Does <ASSET> move at least <thr>% (up OR down) within the next 6 minutes?"
+//   Entries close a minute before the end (the market's on-chain end_ts), so the last minute can't be picked off.
 //   YES = Flinch, NO = Freeze.
 //   - thr is set so the fair YES price is ~50% (calibrated on 60 days of Binance 1m data:
 //     thr = 0.59 · σ_1m · √(minutes), σ_1m = EWMA (half-life 30 min) of the last 120 1m returns;
 //     out-of-sample hit rate 50.8% BTC / 50.8% SOL).
 //   - Settlement: for each of Binance, OKX, Coinbase and Kraken, the last trade before the market's
-//     on-chain start_ts and end_ts (public endpoints, no API keys). The outcome uses the MEDIAN of the
+//     on-chain start_ts and end_ts + lock (public endpoints, no API keys). The outcome uses the MEDIAN of the
 //     per-venue moves and needs at least 3 venues, so no single exchange can decide a round.
 //   - The resolve transaction carries a Memo with every venue's prices and seconds, so anyone can
 //     re-check the outcome with public HTTP calls.
@@ -30,7 +31,10 @@ const USDC_MINT = new PublicKey(
 );
 const KEYPAIR = process.env.KEYPAIR || path.join(__dirname, "secrets", `${CLUSTER}-keeper.json`);
 const ASSETS = (process.env.ASSETS || "BTC,SOL").split(",").map((s) => s.trim().toUpperCase());
-const DURATION = Math.max(300, Number(process.env.DURATION_SECS || 300));
+const DURATION = Math.max(300, Number(process.env.DURATION_SECS || 300)); // trading window (program minimum 300 s)
+// Entries close LOCK seconds before the round is measured: the market's on-chain end_ts is the entry
+// cutoff (the pm-AMM rejects swaps after it), and the move is measured from start to end_ts + LOCK.
+const LOCK = Math.max(0, Number(process.env.LOCK_SECS ?? 60));
 const DEPOSIT = Number(process.env.DEPOSIT_USDC || 100);
 const MIN_SOL = Number(process.env.MIN_SOL || 0.06);
 // Rest between rounds per asset (seconds). Each market costs ~0.028 SOL of rent that the program
@@ -261,18 +265,20 @@ function endBlockFilter(block) {
 }
 
 // Market name: "Flinch BTC 0.123% 5m"
-const NAME_RE = /^Flinch ([A-Z]+) ([0-9.]+)% (\d+)m$/;
+// "Flinch BTC 0.123% 6m L60": 6-minute round whose entries close 60 s before the end (no L = no lock)
+const NAME_RE = /^Flinch ([A-Z]+) ([0-9.]+)% (\d+)m(?: L(\d+))?$/;
 function parseName(name) {
   const m = NAME_RE.exec(name);
-  return m ? { asset: m[1], thrPct: Number(m[2]), minutes: Number(m[3]) } : null;
+  return m ? { asset: m[1], thrPct: Number(m[2]), minutes: Number(m[3]), lock: Number(m[4] || 0) } : null;
 }
+const settleTs = (x) => x.endTs + (x.meta.lock || 0);
 
 async function main() {
   for (const a of ASSETS) if (!BINANCE[a] || !VENUES[a]) throw new Error(`unknown asset ${a}`);
   const kp = loadKeypair();
   const conn = new Connection(RPC, "confirmed");
   const client = PmAmmClient.fromProvider(new AnchorProvider(conn, new Wallet(kp), { commitment: "confirmed" }), PROGRAM_ID, USDC_MINT);
-  log(`flinch keeper ${CLUSTER} assets=${ASSETS.join(",")} duration=${DURATION}s deposit=${DEPOSIT} keeper=${kp.publicKey.toBase58()}`);
+  log(`flinch keeper ${CLUSTER} assets=${ASSETS.join(",")} duration=${DURATION}s lock=${LOCK}s deposit=${DEPOSIT} keeper=${kp.publicKey.toBase58()}`);
 
   const known = new Map(); // pda -> market summary
   let fullAt = 0, cacheAt = 0;
@@ -341,9 +347,9 @@ async function main() {
 
       // 1) open a new market per asset when none is live
       for (const asset of ASSETS) {
-        const live = list.find((x) => x.meta.asset === asset && !x.resolved && x.endTs > t);
+        const live = list.find((x) => x.meta.asset === asset && !x.resolved && settleTs(x) > t);
         if (live || (lastCreate[asset] && t - lastCreate[asset] < 30)) continue;
-        const prevEnd = list.reduce((mx, x) => (x.meta.asset === asset ? Math.max(mx, x.endTs) : mx), 0);
+        const prevEnd = list.reduce((mx, x) => (x.meta.asset === asset ? Math.max(mx, settleTs(x)) : mx), 0);
         if (t < prevEnd + (GAP[asset] || 0)) continue;
         const sol = (await conn.getBalance(kp.publicKey)) / 1e9;
         if (sol < MIN_SOL) { log(`SOL low (${sol.toFixed(3)}), not opening ${asset}`); continue; }
@@ -351,9 +357,9 @@ async function main() {
         if (usdcBal < DEPOSIT * 4) await topUp(kp.publicKey, usdcBal);
         if (usdcBal < DEPOSIT * 1.05) continue;
         lastCreate[asset] = t;
-        const minutes = DURATION / 60;
+        const minutes = (DURATION + LOCK) / 60; // the move is measured over trading + lock
         const thr = await threshold(asset, minutes);
-        const name = `Flinch ${asset} ${(thr * 100).toFixed(3)}% ${minutes}m`;
+        const name = `Flinch ${asset} ${(thr * 100).toFixed(3)}% ${Math.round(minutes)}m${LOCK ? ` L${LOCK}` : ""}`;
         // end_ts from the cluster clock (+5 s slack: the program rejects anything under 300 s)
         const chainNow = await conn.getBlockTime(await conn.getSlot("confirmed"));
         if (!chainNow) throw new Error("no block time");
@@ -394,7 +400,7 @@ async function main() {
               const k = await getJson(`https://data-api.binance.vision/api/v3/klines?symbol=${BINANCE[x.meta.asset]}&interval=1s&limit=2`);
               px[x.meta.asset] = Number(k[k.length - 1][4]);
             }
-            const fair = PM.fairFlinch(px[x.meta.asset] / s0 - 1, x.meta.thrPct / 100, x.endTs - t, DURATION);
+            const fair = PM.fairFlinch(px[x.meta.asset] / s0 - 1, x.meta.thrPct / 100, settleTs(x) - t, settleTs(x) - x.startTs);
             const acc = await client.fetchMarket(x.pda);
             if (!acc || acc.resolved) continue;
             const st = PM.state(acc, now());
@@ -435,7 +441,7 @@ async function main() {
 
       // 3) settle expired rounds from the median move across venues (wait 8 s so the end second is final)
       for (const x of list) {
-        const end = x.endTs;
+        const end = settleTs(x);
         const key = x.pda.toBase58();
         if (x.resolved || settled.has(key) || t < end + 8) continue;
         if (failed[key] && t - failed[key] < 30) continue;

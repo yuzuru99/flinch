@@ -40,7 +40,7 @@ export default function Api() {
       <section className="sheet">
         <h2>Read it from the chain directly</h2>
         <p className="muted small">
-          Everything above is also on Solana. Call <code>getSignaturesForAddress</code> on the keeper <code>{KEEPER.toBase58()}</code>: settle transactions carry a <code>flinch:v3|market|asset|thr|median_move|outcome|venue=start@sec&gt;end@sec;…</code> memo, and each closed round gets a <code>flinch:ledger:v1|market|…|trades|vol|keeper|t=wallet:result,…</code> memo. Rounds are pm-AMM markets (program <code>{PROGRAM_ID.toBase58()}</code>) whose name reads <code>Flinch BTC 0.523% 5m</code>.
+          Everything above is also on Solana. Call <code>getSignaturesForAddress</code> on the keeper <code>{KEEPER.toBase58()}</code>: settle transactions carry a <code>flinch:v3|market|asset|thr|median_move|outcome|venue=start@sec&gt;end@sec;…</code> memo, and each closed round gets a <code>flinch:ledger:v1|market|…|trades|vol|keeper|t=wallet:result,…</code> memo. Rounds are pm-AMM markets (program <code>{PROGRAM_ID.toBase58()}</code>) whose name reads <code>Flinch BTC 0.523% 6m L60</code> (a 6-minute round whose entries close 60 s before the end; the on-chain end_ts is the entry cutoff).
         </p>
         <p className="muted small">
           Want your own pm-AMM markets settled the same way? The keeper's resolver is a few hundred lines in <a href="https://github.com/yuzuru99/flinch/blob/main/keeper/keeper.cjs" target="_blank" rel="noreferrer">keeper.cjs</a>: point it at your markets and it settles them from the four-exchange median with the same memo proof.
