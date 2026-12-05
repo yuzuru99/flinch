@@ -451,3 +451,9 @@ footer .err { color: var(--flinch); }
 }
 @media (max-width: 640px) { .toast { left: 16px; right: 16px; transform: none; max-width: none; justify-content: space-between; } }
 .chart .ln.fl { stroke: var(--flinch); }
+.verify { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+.verify.done { display: grid; gap: 6px; }
+.verify ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: 14px; }
+.verify .ok { color: var(--freeze); }
+.verify .bad { color: var(--flinch); }
+.verify p { margin: 0; font-weight: 600; }

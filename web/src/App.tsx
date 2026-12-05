@@ -5,6 +5,7 @@ import { AnchorProvider } from "@anchor-lang/core";
 import { PmAmmClient, mapAnchorError } from "@pm-amm/sdk";
 import { PublicKey } from "@solana/web3.js";
 import { ASSETS, CLUSTER, FAUCET, LAUNCH_DEPOSIT_SOL, PROGRAM_ID, RESOLVER, USDC_LABEL, USDC_MINT, explorerAddr, explorerTx, type Asset } from "./config";
+import { verifyProof, type Verdict } from "./lib/verify";
 import { fetchTicks, priceBefore, readClient, usdcBalance, type Tick } from "./lib/data";
 import {
   CREATOR_LAUNCH_AFTER, createIxs, fee, fetchBets, fetchProof, fetchStakes, joinIxs, marketTimes, payout, phaseOf, scanBets,
@@ -34,7 +35,14 @@ const when = (ts: number) => {
 const shortKey = (k: string) => `${k.slice(0, 4)}…${k.slice(-4)}`;
 const sideName = (s: Side) => (s === "flinch" ? "Flinch" : "Freeze");
 const question = (b: Bet) => `Will ${b.asset} move ${b.thrPct.toFixed(3)}% either way within ${b.minutes} minutes?`;
-const betUrl = (key: string) => `${location.origin}${location.pathname}#b/${key}`;
+// shared links are /b/<vault> (a path, so Blink clients can map it to the Action); inside the app
+// everything stays on hash routes
+const betUrl = (key: string) => `${location.origin}/b/${key}`;
+const actionUrl = (key: string) => `${location.origin}/api/actions/bet?b=${key}`;
+const blinkUrl = (key: string) => `https://dial.to/?action=${encodeURIComponent(`solana-action:${actionUrl(key)}`)}${CLUSTER === "devnet" ? "&cluster=devnet" : ""}`;
+if (/^\/b\/[1-9A-HJ-NP-Za-km-z]{32,44}\/?$/.test(location.pathname)) {
+  history.replaceState(null, "", `/#b/${location.pathname.split("/")[2]}`);
+}
 
 type Toast = { kind: "ok" | "err" | "info"; text: string; sig?: string } | null;
 type Route = { page: "home" } | { page: "bet"; key: string } | { page: "stats" } | { page: "api" };
@@ -597,7 +605,9 @@ function BetPage({ bet: b, betKey, ctx }: { bet: Bet | undefined; betKey: string
             <input readOnly value={share} onFocus={(e) => e.currentTarget.select()} aria-label="Bet link" />
             <button className="ghost" onClick={() => { navigator.clipboard?.writeText(share).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }).catch(() => {}); }}>{copied ? "Copied" : "Copy link"}</button>
             <a className="ghost" href={`https://x.com/intent/post?text=${encodeURIComponent(xText)}&url=${encodeURIComponent(share)}`} target="_blank" rel="noreferrer">Post on X</a>
+            <a className="ghost" href={blinkUrl(b.key)} target="_blank" rel="noreferrer">Open as Blink</a>
           </div>
+          <p className="muted small">The link is also a Solana Action: in a Blink-enabled wallet, extension or dial.to, people can take the other side right where they see it, without opening Flinch.</p>
         </section>
       )}
 
@@ -622,6 +632,7 @@ function BetPage({ bet: b, betKey, ctx }: { bet: Bet | undefined; betKey: string
             </tbody>
           </table>
           <p className="muted small">Times in UTC. Each is the venue's last trade before the window's first and last second.</p>
+          <Verify asset={b.asset} thrPct={b.thrPct} proof={proof} />
         </section>
       )}
 
@@ -630,6 +641,34 @@ function BetPage({ bet: b, betKey, ctx }: { bet: Bet | undefined; betKey: string
         {b.market && <> · market <a href={explorerAddr(b.market)} target="_blank" rel="noreferrer">{shortKey(b.market)}</a></>}
       </p>
     </main>
+  );
+}
+
+/** Re-check the settlement from this browser against the exchanges' own public data. */
+function Verify({ asset, thrPct, proof }: { asset: string; thrPct: number; proof: Proof }) {
+  const [v, setV] = useState<Verdict | "busy" | null>(null);
+  if (v === null || v === "busy") {
+    return (
+      <div className="verify">
+        <button className="ghost" disabled={v === "busy"} onClick={() => { setV("busy"); verifyProof(asset, thrPct, proof).then(setV).catch(() => setV(null)); }}>
+          {v === "busy" ? "Asking the exchanges…" : "Verify it yourself"}
+        </button>
+        <span className="muted small">Your browser asks Binance, OKX, Coinbase and Kraken directly for these seconds and recomputes the result. Flinch's servers aren't involved.</span>
+      </div>
+    );
+  }
+  const mark = (c: { ok: boolean; how: string }) => <span className={c.ok ? "ok" : "bad"} title={c.how}>{c.ok ? "✓" : "✗"} {c.how}</span>;
+  return (
+    <div className="verify done">
+      <ul>
+        {v.legs.map((l) => <li key={l.venue}><b>{VENUE_NAME[l.venue] ?? l.venue}</b> start {mark(l.start)}; end {mark(l.end)}</li>)}
+      </ul>
+      <p className={v.matches ? "ok" : "bad"}>
+        {v.medianPct == null
+          ? `Only ${v.usable} exchange${v.usable === 1 ? "" : "s"} could be confirmed from here, so the result can't be recomputed in this browser.`
+          : `${v.usable} of ${v.legs.length} exchanges confirmed. Recomputed median move ${v.medianPct >= 0 ? "+" : ""}${v.medianPct.toFixed(4)}% against ±${thrPct.toFixed(3)}%: ${v.outcome === "flinch" ? "Flinch" : "Freeze"}. ${v.matches ? "Matches the on-chain result." : "Does NOT match the on-chain result."}`}
+      </p>
+    </div>
   );
 }
 

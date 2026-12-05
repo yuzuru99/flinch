@@ -26,6 +26,10 @@ Flinch makes that one thing something you can bet on with a friend, with no opti
 5. **Winners split the pot.** Flinch resolves through the vault (`resolve_bet_vault`) and settles it (`settle_bet_vault`, permissionless). Each winner claims `pot × stake / winning side total` (`claim_bet`); losers close their stake account to get its rent back. The pot is never touched: the vault launches with `lp_bps = 0`, so 5 + 5 staked pays 10.
 6. **If Flinch never resolves**, anyone can void the vault an hour after the window ends (`void_bet_vault`) and every stake comes back. The worst case for a player is getting their money back, not losing it to an operator.
 
+**Share it anywhere: every bet is a Blink.** A bet's link (`/b/<vault>`) is also a Solana Action ([`web/api/actions/bet.js`](web/api/actions/bet.js), mapped by [`actions.json`](web/public/actions.json)). In a Blink-enabled wallet or extension, on X or on dial.to, people see the question and the pot and take a side right there; the Action builds the stake transaction for their wallet. A 1v1 challenge refuses every wallet but the invited one.
+
+**Don't trust the resolver, check it.** "Verify it yourself" on a settled bet makes the viewer's browser ask Binance, OKX, Coinbase and Kraken directly for the seconds in the memo ([`web/src/lib/verify.ts`](web/src/lib/verify.ts)): each venue's 1-second candle or last trade must match the memo's price (Coinbase, which has no per-second history, must have it inside that minute's range), then the median and the outcome are recomputed and compared with the chain.
+
 **Who pays for what.** Players fund every pot. The creator's deposit pays the bet's Solana rent; the 1% fee on stakes goes to the resolver's wallet. Flinch never seeds liquidity, tops up a pool or runs a faucet on mainnet, and the same program and code run on devnet and mainnet (the pm-AMM's devnet and mainnet bytecode are identical).
 
 ## Why the pm-AMM
@@ -42,9 +46,10 @@ The pm-AMM's **Bet Vaults** ("winner takes the pot, the pot is the liquidity") a
 |---|---|
 | [`keeper/resolver.cjs`](keeper/resolver.cjs) | The resolver: finds Bet Vaults whose resolver is Flinch, launches them at the start time (or refunds the deposit when they can't start), resolves from the four-exchange median with the v4 memo, settles. Runs as a systemd service. `READ_ONLY=1` dry-runs against any cluster. |
 | [`keeper/venues.cjs`](keeper/venues.cjs) | Last-trade-before-second lookups on Binance, OKX, Coinbase and Kraken, and the median. |
-| [`keeper/test/`](keeper/test) | End-to-end scripts: full bet flow, allowlist and void, mainnet read-only probe. |
+| [`keeper/test/`](keeper/test) | End-to-end scripts: full bet flow, allowlist and void, creator launch, mainnet read-only probe. |
+| [`web/e2e/`](web/e2e) | Browser end-to-end runs against the live site with two wallets: 1v1 via link (desktop + phone), no taker → refund, resolver offline → "Start it now" and "Cancel and refund", Blink stake. |
 | [`web/`](web) | Vite + React app: open a bet, share the link, take a side, live price trace with the ±X band, claim, refund, start-it-now and void buttons, per-bet proof table, Stats page. Wallets via Wallet Standard (Phantom, Solflare, Backpack). |
-| [`web/api/`](web/api) | Public endpoints (Vercel functions, no key, any origin): `/api/vol` volatility and suggested lines, `/api/rounds?kind=bet` settlement record. |
+| [`web/api/`](web/api) | Public endpoints (Vercel functions, no key, any origin): `/api/actions/bet` the Solana Action for every bet, `/api/vol` volatility and suggested lines, `/api/rounds?kind=bet` settlement record. |
 | [`research/`](research) | Line calibration, plus the volatility research Flinch grew out of. |
 | [`keeper/keeper.cjs`](keeper/keeper.cjs) | The retired v1 keeper (house-funded six-minute rounds), kept for its history on the Stats page. |
 
