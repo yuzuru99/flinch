@@ -29,7 +29,7 @@ export default function Seismo(props: { ticks: Tick[]; startTs: number | null; e
     }
     const ref0 = startPx ?? vis[0].p;
     let lo = Math.min(...vis.map((x) => x.p)), hi = Math.max(...vis.map((x) => x.p));
-    if (startPx && thr) { lo = Math.min(lo, startPx * (1 - thr * 1.6)); hi = Math.max(hi, startPx * (1 + thr * 1.6)); }
+    if (startPx && thr) { lo = Math.min(lo, startPx * (1 - thr * 1.2)); hi = Math.max(hi, startPx * (1 + thr * 1.2)); }
     const pad = (hi - lo) * 0.08 || ref0 * 0.0005;
     lo -= pad; hi += pad;
     const L = 8, R = 8, T = 10, B = 10;
