@@ -46,7 +46,10 @@ const K = 0.59;
 const PRICE_KEEPER = process.env.PRICE_KEEPER !== "0";
 const PRICE_BUDGET = Number(process.env.PRICE_BUDGET || 1000);
 const PRICE_STEP = Number(process.env.PRICE_STEP || 60); // max per single trade
-const PRICE_GAP = 0.07; // act when pool and fair odds differ by more than 7 points (each trade costs the 1% protocol fee)
+const PRICE_GAP = 0.07; // fee-free token swaps (YES<->NO) when pool and fair odds differ by more than 7 points
+// USDC buys cost the keeper the 1% protocol share of the 2% fee, which was most of its losses: only when
+// the pool is far off (default 15 points) and the fee-free tokens have run out.
+const PRICE_GAP_USDC = Number(process.env.PRICE_GAP_USDC || 0.15);
 const MEMO_PROGRAM = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
 const BINANCE = { BTC: "BTCUSDT", SOL: "SOLUSDT", ETH: "ETHUSDT" };
 
@@ -425,7 +428,8 @@ async function main() {
               log(`price ${x.meta.asset} pool ${(st.price * 100).toFixed(1)}% -> fair ${(fair * 100).toFixed(1)}%: ${tr.tokenDir} ${(tokAmt / 1e6).toFixed(2)} (fee-free) tx=${sig2}`);
               continue;   // re-check next cycle; USDC only if tokens run out
             }
-            // 2) otherwise buy with USDC (2% fee, half of it back to the keeper as creator)
+            // 2) otherwise buy with USDC (2% fee, half of it back to the keeper as creator), only when far off
+            if (Math.abs(fair - st.price) < PRICE_GAP_USDC) continue;
             const left = Math.round(PRICE_BUDGET * 1e6) - (pkSpent[key] || 0);
             const amount = Math.min(tr.amount, left, Math.round(PRICE_STEP * 1e6));
             if (amount < 500_000) continue;
