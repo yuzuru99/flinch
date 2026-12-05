@@ -38,6 +38,7 @@ The pm-AMM's **Bet Vaults** ("winner takes the pot, the pot is the liquidity") a
 
 - **Custody stays on-chain.** Stakes sit in the vault; Flinch can only launch, resolve and settle, never withdraw.
 - **Refund and void are built in**, so a missing opponent or a missing resolver both end with stakes returned.
+- **Why `lp_bps = 0` (no trading against the pot).** Opening the pot for live trading would make the stakers the pool's liquidity provider against traders who watch the price. [`research/pot_as_liquidity.cjs`](research/pot_as_liquidity.cjs) simulates it on the pm-AMM curve with a trader who moves the pool to the fair probability whenever the edge beats the 2% fee, crediting every fee to the pot: the pot ends at **80%** of the stakes on a 5-minute bet, and **88–91%** even with trading closed a minute early (control without trading: 100%). The dynamic pm-AMM spreads that loss evenly in time, but it doesn't remove it; on short, public-price questions the stakers would pay for it. Flinch keeps the pot whole and uses the vault for what it does best.
 - **The launched market is a real pm-AMM market** (dynamic `L_eff = L₀·√(T−t)`), so a bet's pot is visible on-chain as a priced Flinch/Freeze market for its whole window.
 
 ## What's in this repo
