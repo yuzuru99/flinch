@@ -22,7 +22,7 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   if(await bal()<50){const r=await fetch("https://pm-amm-devnet.vercel.app/api/faucet",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({wallet:me.publicKey.toBase58()})});const b=await r.json();console.log("faucet",r.status);if(b.signature)await conn.confirmTransaction(b.signature,"confirmed");}
   console.log("mUSDC",await bal());
   const c=PmAmmClient.fromProvider(new AnchorProvider(conn,new Wallet(me),{commitment:"confirmed"}),PROGRAM_ID,USDC);
-  const H=await import("./test/pmhelpers.mjs");
+  const H=await import("../pmhelpers.mjs");
   const all=await c.program.account.market.all([{memcmp:{offset:8,bytes:keeper.publicKey.toBase58()}}]);
   const now=Math.floor(Date.now()/1000);
   const live=all.filter(x=>!x.account.resolved&&x.account.endTs.toNumber()>now+40&&decodeName(x.account.name).startsWith("Flinch BTC")).sort((a,b)=>b.account.endTs-a.account.endTs)[0];

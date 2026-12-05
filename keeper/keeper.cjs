@@ -18,6 +18,7 @@ const path = require("path");
 const { Connection, Keypair, PublicKey, TransactionInstruction, ComputeBudgetProgram } = require("@solana/web3.js");
 const { AnchorProvider, Wallet } = require("@anchor-lang/core");
 const { PmAmmClient, randomU48 } = require("@pm-amm/sdk");
+const PM = require("./pmmath.cjs");
 const { getAssociatedTokenAddressSync } = require("@solana/spl-token");
 const bs58 = (() => { const m = require("bs58"); return m.default || m; })();
 
@@ -36,9 +37,16 @@ const MIN_SOL = Number(process.env.MIN_SOL || 0.06);
 // never returns, so quieter assets run fewer rounds. Format: "BTC:0,SOL:600".
 const GAP = Object.fromEntries((process.env.GAPS || "BTC:0,SOL:600").split(",").map((x) => { const [a, g] = x.split(":"); return [a.trim().toUpperCase(), Number(g) || 0]; }));
 const K = 0.59;
+// Price keeper: nudge each live pool toward the fair odds implied by the move so far, so the pool
+// never sits at a stale 50% while the answer is already clear. Spends at most PRICE_BUDGET per round.
+const PRICE_KEEPER = process.env.PRICE_KEEPER !== "0";
+const PRICE_BUDGET = Number(process.env.PRICE_BUDGET || 300);
+const PRICE_STEP = Number(process.env.PRICE_STEP || 60); // max per single trade
+const PRICE_GAP = 0.05; // act when pool and fair odds differ by more than 5 points
 const MEMO_PROGRAM = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
 const BINANCE = { BTC: "BTCUSDT", SOL: "SOLUSDT", ETH: "ETHUSDT" };
 
+const HELPERS = import(path.join(__dirname, "pmhelpers.mjs")); // exact swap quotes (same code as the web app)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const now = () => Math.floor(Date.now() / 1000);
 const log = (...a) => console.log(new Date().toISOString(), ...a);
@@ -213,6 +221,7 @@ async function main() {
   const settled = new Set(); // resolved in this run (the cached list can lag one refresh)
   const claimTries = {}; // pda -> failed recycle attempts
   const snapTry = {}; // pda -> last start-snapshot attempt
+  const pkAt = {}, pkSpent = {}; // price keeper: last check, raw USDC spent per round
   const STATE = path.join(path.dirname(KEYPAIR), "..", `state-${CLUSTER}.json`);
   let claimed = new Set();
   let starts = {}; // pda -> venue snapshot at start_ts (taken right after the round opens)
@@ -299,6 +308,42 @@ async function main() {
         snapTry[key] = t;
         const snap = await snapshot(x.meta.asset, x.startTs);
         if (Object.values(snap).filter((v) => v.price).length >= 3) { starts[key] = snap; saveState(); }
+      }
+
+      // 2b) price keeper
+      if (PRICE_KEEPER) {
+        const px = {};
+        for (const x of list) {
+          const key = x.pda.toBase58();
+          if (x.resolved || t >= x.endTs - 8 || t < x.startTs + 3) continue;
+          if (pkAt[key] && t - pkAt[key] < 6) continue;
+          const s0 = starts[key] && starts[key].binance && starts[key].binance.price;
+          if (!s0) continue;
+          pkAt[key] = t;
+          try {
+            if (px[x.meta.asset] == null) {
+              const k = await getJson(`https://data-api.binance.vision/api/v3/klines?symbol=${BINANCE[x.meta.asset]}&interval=1s&limit=2`);
+              px[x.meta.asset] = Number(k[k.length - 1][4]);
+            }
+            const fair = PM.fairFlinch(px[x.meta.asset] / s0 - 1, x.meta.thrPct / 100, x.endTs - t, DURATION);
+            const acc = await client.fetchMarket(x.pda);
+            if (!acc || acc.resolved) continue;
+            const st = PM.state(acc, now());
+            if (Math.abs(fair - st.price) < PRICE_GAP) continue;
+            const target = Math.min(0.98, Math.max(0.02, fair));
+            const tr = PM.tradeToPrice(st, target);
+            const left = Math.round(PRICE_BUDGET * 1e6) - (pkSpent[key] || 0);
+            const amount = Math.min(tr.amount, left, Math.round(PRICE_STEP * 1e6));
+            if (amount < 500_000) continue;
+            const H = await HELPERS;
+            const q = H.quoteSwap(acc, tr.dir, amount, now());
+            const sig = await client.send.swap(x.pda, tr.dir, amount, H.minOutput(q, 300));
+            pkSpent[key] = (pkSpent[key] || 0) + amount;
+            log(`price ${x.meta.asset} pool ${(st.price * 100).toFixed(1)}% -> fair ${(fair * 100).toFixed(1)}%: ${tr.dir} ${(amount / 1e6).toFixed(2)} tx=${sig}`);
+          } catch (err) {
+            log(`price keeper ${key}: ${String(err.message || err).slice(0, 160)}`);
+          }
+        }
       }
 
       // 3) settle expired rounds from the median move across venues (wait 8 s so the end second is final)

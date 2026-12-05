@@ -111,7 +111,9 @@ export default function App() {
   useEffect(() => {
     loadAll();
     const id = setInterval(() => { if (!document.hidden) loadAll(); }, 20000);
-    return () => clearInterval(id);
+    const onVis = () => { if (!document.hidden) { loadAll(); } };
+    document.addEventListener("visibilitychange", onVis);
+    return () => { clearInterval(id); document.removeEventListener("visibilitychange", onVis); };
   }, [loadAll]);
   useEffect(() => {
     const id = setInterval(() => { if (!document.hidden) refreshLive(); }, 5000);
@@ -124,6 +126,13 @@ export default function App() {
     return out;
   }, [markets, now]);
   const cur = live[asset];
+  // between rounds: look for the next one every 4 s instead of waiting for the 20 s refresh
+  const waiting = !cur;
+  useEffect(() => {
+    if (!waiting) return;
+    const id = setInterval(() => { if (!document.hidden) loadAll(); }, 4000);
+    return () => clearInterval(id);
+  }, [waiting, loadAll]);
   const ofAsset = useMemo(() => markets.filter((m) => m.asset === asset), [markets, asset]);
   const closed = useMemo(() => ofAsset.filter((m) => m.endTs <= now).sort((x, y) => y.endTs - x.endTs), [ofAsset, now]);
   const settled = closed.filter((m) => m.winner);
@@ -175,7 +184,8 @@ export default function App() {
   const move = startPx && lastPx ? lastPx / startPx - 1 : null;
   const outside = move != null && cur ? Math.abs(move) >= cur.thrPct / 100 : false;
   const pFlinch = cur?.acc ? marketState(cur.acc, now).price : null;
-  const fair = cur && startPx && lastPx ? fairFlinch(tk, lastPx / startPx - 1, cur.thrPct / 100, cur.endTs - now) : null;
+  const fair = cur && startPx && lastPx ? fairFlinch(lastPx / startPx - 1, cur.thrPct / 100, cur.endTs - now, cur.endTs - cur.startTs) : null;
+  const justEnded = !cur ? closed[0] : undefined;
   const curHold = cur ? holdings.find((h) => h.market.pda.equals(cur.pda)) : undefined;
 
   useEffect(() => {
@@ -278,6 +288,16 @@ export default function App() {
                     <>
                       Will {asset} move <b>{cur.thrPct.toFixed(3)}%</b> either way before {hhmm(cur.endTs)}?
                     </>
+                  ) : justEnded && now - justEnded.endTs < 120 ? (
+                    <>
+                      Round {ofAsset.filter((m) => m.startTs <= justEnded.startTs).length} closed{" "}
+                      {justEnded.winner ? (
+                        <b className={justEnded.winner === "flinch" ? "fl" : "fz"}>{justEnded.winner === "flinch" ? "Flinch" : "Freeze"}</b>
+                      ) : (
+                        <>and is settling</>
+                      )}
+                      . The next one opens in a few seconds.
+                    </>
                   ) : (
                     <>The next {asset} round opens in a moment.</>
                   )}
@@ -338,7 +358,7 @@ export default function App() {
               Resolves <b className="fl">Flinch</b> if {asset} ends the round at least the stated percentage above or below where it started; otherwise <b className="fz">Freeze</b>. The move is the median of four exchanges (Binance, OKX, Coinbase and Kraken), each measured from its last trade before the round's first second to its last trade before the deadline. At least three exchanges must report, so no single venue can decide a round. The chart above shows Binance for speed.
             </p>
             <p>
-              The line is set when the round opens, so both sides start near 50%: 0.59 × the EWMA of one-minute volatility × √5. On 30 days the rule had never seen, Flinch won 50.8% of rounds. Settlement runs automatically about ten seconds after the deadline, and the settle transaction records every exchange's prices in a memo so anyone can check them. Each winning share pays 1 {USDC_LABEL}.
+              The line is set when the round opens, so both sides start near 50%: 0.59 × the EWMA of one-minute volatility × √5. On 30 days the rule had never seen, Flinch won 50.8% of rounds. While a round runs, the keeper trades the pool toward these fair odds every few seconds (up to 300 {USDC_LABEL} per round), so prices keep moving as the deadline nears instead of sitting at the opening 50%. Settlement runs automatically about ten seconds after the deadline, and the settle transaction records every exchange's prices in a memo so anyone can check them. Each winning share pays 1 {USDC_LABEL}.
             </p>
           </section>
 
@@ -527,21 +547,14 @@ const normCdf = (x: number) => {
   return x >= 0 ? (1 + y) / 2 : (1 - y) / 2;
 };
 
-/** P(|final move| >= thr) given the move so far, seconds left and recent one-second volatility. */
-function fairFlinch(ticks: Tick[], moveNow: number, thr: number, secsLeft: number): number | null {
+/**
+ * P(|final move| >= thr) given the move so far and seconds left. Volatility is the one implied by
+ * the round's own threshold (thr is the median absolute move for the full round), so a fresh round
+ * reads 50% and this matches what the keeper uses to keep the pool priced.
+ */
+function fairFlinch(moveNow: number, thr: number, secsLeft: number, duration: number): number {
   if (secsLeft <= 0) return Math.abs(moveNow) >= thr ? 1 : 0;
-  const recent = ticks.slice(-600);
-  if (recent.length < 120) return null;
-  let ss = 0, n = 0;
-  for (let i = 1; i < recent.length; i++) {
-    const dt = recent[i].t - recent[i - 1].t;
-    if (dt <= 0) continue;
-    const r = Math.log(recent[i].p / recent[i - 1].p);
-    ss += (r * r) / dt; n++;
-  }
-  if (!n) return null;
-  const sd = Math.sqrt((ss / n) * secsLeft);
-  if (!(sd > 0)) return null;
+  const sd = (thr / 0.6745) * Math.sqrt(secsLeft / Math.max(duration, 1));
   return normCdf((-thr - moveNow) / sd) + 1 - normCdf((thr - moveNow) / sd);
 }
 
