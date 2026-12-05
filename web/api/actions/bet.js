@@ -61,7 +61,7 @@ async function readBet(conn, key) {
   const d = a.data, pk = (o) => new PublicKey(d.subarray(o, o + 32)), u64 = (o) => Number(d.readBigUInt64LE(o));
   const name = Buffer.from(d.subarray(112, 176)).toString("utf8").replace(/\0+$/, "");
   const m = NAME_RE.exec(name);
-  if (!m || !pk(40).equals(RESOLVER)) return { foreign: true };
+  if (!m || !pk(40).equals(RESOLVER) || d.readUInt16LE(220) !== 0) return { foreign: true }; // lp_bps must be 0
   const n = d[224];
   return {
     creator: pk(8),

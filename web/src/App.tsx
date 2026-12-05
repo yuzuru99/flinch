@@ -522,11 +522,16 @@ function BetPage({ bet: b, betKey, ctx }: { bet: Bet | undefined; betKey: string
   const startTs = t?.start ?? null, endTs = t && b ? t.start + b.minutes * 60 : null;
   useEffect(() => {
     if (!b || startTs == null) return;
-    let gone = false;
+    let gone = false, have: Tick[] = [];
+    // the whole window once (a 60-minute bet is several pages), then only the seconds since the last tick
     const load = async () => {
       try {
-        const k = await fetchTicks(b.asset, startTs - 45);
-        if (!gone) setTicks(k);
+        const from = have.length ? have[have.length - 1].t : startTs - 45;
+        const k = await fetchTicks(b.asset, from, endTs ? Math.min(nowSec(), endTs + 2) : nowSec());
+        if (gone) return;
+        const last = have.length ? have[have.length - 1].t : -Infinity;
+        have = have.concat(k.filter((x) => x.t > last));
+        setTicks(have);
       } catch { /* retry */ }
     };
     load();
@@ -594,9 +599,9 @@ function BetPage({ bet: b, betKey, ctx }: { bet: Bet | undefined; betKey: string
           <span className="fz" style={{ flexGrow: Math.max(b.no, b.yes + b.no ? 0 : 1) }} />
         </div>
         <p className="potnums">
-          <span className="fl">Flinch {usd(b.yes)}{b.yes > 0 && !b.settled ? ` · pays ×${fmt((b.yes + b.no) / b.yes)}` : ""}</span>
+          <span className="fl">Flinch {usd(b.yes)}{b.yes > 0 && (ph === "staking" || ph === "starting" || ph === "live" || ph === "settling") ? ` · pays ×${fmt((b.yes + b.no) / b.yes)}` : ""}</span>
           <span>pot {usd(b.yes + b.no)} {USDC_LABEL}</span>
-          <span className="fz">Freeze {usd(b.no)}{b.no > 0 && !b.settled ? ` · pays ×${fmt((b.yes + b.no) / b.no)}` : ""}</span>
+          <span className="fz">Freeze {usd(b.no)}{b.no > 0 && (ph === "staking" || ph === "starting" || ph === "live" || ph === "settling") ? ` · pays ×${fmt((b.yes + b.no) / b.no)}` : ""}</span>
         </p>
       </section>
 

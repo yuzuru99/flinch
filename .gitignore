@@ -6,3 +6,4 @@ state-*.json
 *.tsbuildinfo
 .env*
 .vercel
+resolver-state-*.json

@@ -43,12 +43,13 @@ type Raw = {
   authority: PublicKey; name: number[]; commitEndTs: { toNumber(): number }; marketEndTs: { toNumber(): number };
   yesTotal: { toNumber(): number }; noTotal: { toNumber(): number }; minTotal: { toNumber(): number };
   launched: boolean; market: PublicKey; settled: boolean; winningSide: number; payoutPool: { toNumber(): number };
-  refunding: boolean; voided: boolean; voidGraceSecs: { toNumber(): number }; allowlistLen: number; allowlist: PublicKey[];
+  refunding: boolean; voided: boolean; voidGraceSecs: { toNumber(): number }; allowlistLen: number; allowlist: PublicKey[]; lpBps: number;
 };
 
 function toBet(pda: PublicKey, v: Raw): Bet | null {
   const m = NAME_RE.exec(decodeName(v.name));
-  if (!m || !(ASSETS as readonly string[]).includes(m[1])) return null;
+  // Flinch bets keep the pot whole (lp_bps 0); the resolver refuses anything else
+  if (!m || !(ASSETS as readonly string[]).includes(m[1]) || v.lpBps !== 0) return null;
   return {
     pda, key: pda.toBase58(), creator: v.authority.toBase58(), asset: m[1] as Asset, thrPct: Number(m[2]), minutes: Number(m[3]),
     commitEnd: v.commitEndTs.toNumber(), marketEnd: v.marketEndTs.toNumber(),

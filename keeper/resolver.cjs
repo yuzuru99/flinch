@@ -54,6 +54,8 @@ function judge(v) {
   const marketSecs = v.marketEndTs.toNumber() - v.commitEndTs.toNumber();
   if (marketSecs < 300 + LAUNCH_SLACK || marketSecs > minutes * 60 + 600) return { invalid: `market duration ${marketSecs}s for ${minutes}m` };
   if (v.voidGraceSecs.toNumber() < MIN_GRACE) return { invalid: `void grace ${v.voidGraceSecs.toNumber()}s` };
+  // a Flinch bet keeps the pot whole: no share of it may become tradable liquidity
+  if (v.lpBps !== 0) return { invalid: `lp_bps ${v.lpBps}` };
   return { asset: m[1], thr, minutes, name };
 }
 
@@ -79,14 +81,31 @@ async function main() {
 
   log(`flinch resolver v4 ${CLUSTER}${READ_ONLY ? " READ-ONLY" : ""} resolver=${me.toBase58()} rpc=${RPC_URL.replace(/api-key=[^&]+/, "api-key=…")} usdc=${USDC_MINT.toBase58()}`);
 
-  /** The creator's launch deposit: a transfer of >= DEPOSIT from vault.authority to us in a tx touching the vault. */
+  // Each deposit transfer and each fee transfer can back one vault only. Without this, one
+  // transaction that creates several vaults (or stakes on several) next to a single transfer
+  // could have it refunded, or rebated, once per vault.
+  st.claimed ??= {};
+  const claim = (id, key) => { if (st.claimed[id] && st.claimed[id] !== key) return false; st.claimed[id] = key; return true; };
+  /** Every program instruction in the transaction touches this vault (so its transfers belong to it). */
+  const onlyThisVault = (ixs, pda) => {
+    const prog = ixs.filter((ix) => ix.programId && ix.programId.equals(PROGRAM_ID));
+    return prog.length > 0 && prog.every((ix) => (ix.accounts || []).some((a) => a.equals(pda)));
+  };
+
+  /** The creator's launch deposit: a transfer of >= DEPOSIT from vault.authority to us, in a transaction
+   *  whose program instructions all concern this vault, not already claimed by another vault. */
   async function depositOf(pda, authority) {
+    const key = pda.toBase58();
     const sigs = (await conn.getSignaturesForAddress(pda, { limit: 50 })).filter((s) => !s.err).reverse();
     for (const s of sigs.slice(0, 5)) { // the creation transaction comes first
       const tx = await conn.getParsedTransaction(s.signature, { maxSupportedTransactionVersion: 0 });
-      for (const ix of (tx && tx.transaction.message.instructions) || []) {
-        const p = ix.parsed;
-        if (ix.program === "system" && p && p.type === "transfer" && p.info.destination === me.toBase58() && p.info.source === authority.toBase58() && p.info.lamports >= DEPOSIT_LAMPORTS) {
+      const ixs = (tx && tx.transaction.message.instructions) || [];
+      if (!onlyThisVault(ixs, pda)) continue;
+      for (let i = 0; i < ixs.length; i++) {
+        const p = ixs[i].parsed;
+        if (ixs[i].program === "system" && p && p.type === "transfer" && p.info.destination === me.toBase58() && p.info.source === authority.toBase58() && p.info.lamports >= DEPOSIT_LAMPORTS) {
+          if (!claim(`dep:${s.signature}:${i}`, key)) continue;
+          save();
           return { lamports: p.info.lamports, sig: s.signature };
         }
       }
@@ -109,21 +128,23 @@ async function main() {
     log(`deposit back ${lamports / 1e9} SOL to ${v.authority.toBase58()} for ${key} (${why}) tx=${sig}`);
   }
 
-  /** App fees (raw USDC) this vault's stake transactions actually paid to our USDC account. */
+  /** App fees (raw USDC) this vault's stake transactions actually paid to our USDC account; a
+   *  transaction counts only if all its program instructions concern this vault, and once. */
   async function feesPaid(pda) {
+    const key = pda.toBase58();
     const myAta = getAssociatedTokenAddressSync(USDC_MINT, me, true).toBase58();
     let raw = 0;
     const sigs = (await conn.getSignaturesForAddress(pda, { limit: 200 })).filter((x) => !x.err);
     for (const x of sigs) {
       const tx = await conn.getParsedTransaction(x.signature, { maxSupportedTransactionVersion: 0 });
       const ixs = (tx && tx.transaction.message.instructions) || [];
-      // only stake transactions: one that calls bet_commit on this program
-      if (!ixs.some((ix) => ix.programId && ix.programId.equals(PROGRAM_ID))) continue;
-      for (const ix of ixs) {
+      if (!onlyThisVault(ixs, pda)) continue;
+      ixs.forEach((ix, i) => {
         const q = ix.parsed;
-        if (ix.program === "spl-token" && q && q.type === "transferChecked" && q.info.destination === myAta && q.info.mint === USDC_MINT.toBase58()) raw += Number(q.info.tokenAmount.amount);
-      }
+        if (ix.program === "spl-token" && q && q.type === "transferChecked" && q.info.destination === myAta && q.info.mint === USDC_MINT.toBase58() && claim(`fee:${x.signature}:${i}`, key)) raw += Number(q.info.tokenAmount.amount);
+      });
     }
+    save();
     return raw;
   }
 
@@ -198,7 +219,12 @@ async function main() {
         try {
           const bet = judge(v);
           // deposit: looked up once per vault
-          if (r.deposit === undefined) { r.deposit = await depositOf(pda, v.authority); save(); }
+          // (looked up again while staking is open, in case the RPC's history lagged the first time)
+          const recheck = r.deposit === null && !v.launched && (t - (r.depositAt || 0) > 60 || (t >= v.commitEndTs.toNumber() && !r.depositFinal));
+          if (r.deposit === undefined || recheck) {
+            if (r.deposit === null && t >= v.commitEndTs.toNumber()) r.depositFinal = true;
+            r.deposit = await depositOf(pda, v.authority); r.depositAt = t; save();
+          }
 
           if (!v.launched) {
             if (t < v.commitEndTs.toNumber() + 2) continue; // staking still open (2 s for cluster clock drift)
