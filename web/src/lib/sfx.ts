@@ -1,12 +1,12 @@
-// Synthesised sound effects for the ice chart (no audio files). Off by default; the choice is
+// Synthesised sound effects for the ice chart (no audio files). On by default; the choice is
 // remembered per browser. Browsers only allow audio after a tap, so the context starts on the toggle.
 let ctx: BaseAudioContext | null = null;
 let master: GainNode | null = null;
 let noiseBuf: AudioBuffer | null = null;
-let on = false;
+let on = true;
 const KEY = "flinch.sfx";
 const listeners = new Set<(v: boolean) => void>();
-try { on = localStorage.getItem(KEY) === "1"; } catch { /* storage blocked */ }
+try { on = localStorage.getItem(KEY) !== "0"; } catch { /* storage blocked */ }
 
 function ensure(): BaseAudioContext | null {
   if (!ctx) {
@@ -24,8 +24,15 @@ function ensure(): BaseAudioContext | null {
   if (ctx.state === "suspended") void (ctx as AudioContext).resume();
   return ctx;
 }
-// a saved "on" needs one tap anywhere before the browser lets it play
-if (typeof window !== "undefined") window.addEventListener("pointerdown", () => { if (on) ensure(); }, { once: true });
+// browsers keep audio locked until the visitor interacts with the page: unlock on the first tap, click or key
+if (typeof window !== "undefined") {
+  const unlock = () => {
+    if (!on) return;
+    const c = ensure();
+    if (c && c.state === "running") ["pointerdown", "keydown", "touchend"].forEach((ev) => window.removeEventListener(ev, unlock));
+  };
+  ["pointerdown", "keydown", "touchend"].forEach((ev) => window.addEventListener(ev, unlock));
+}
 
 export const sfxOn = () => on;
 export function setSfx(v: boolean) {
