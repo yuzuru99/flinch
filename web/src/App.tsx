@@ -315,6 +315,24 @@ export default function App() {
           </dl>
         </section>
 
+        {(!wallet.publicKey || (usdc != null && usdc < 1)) && (
+          <section className="start" aria-label="Start in a minute">
+            <h2>Start in a minute</h2>
+            <ol>
+              <li>
+                <b>Switch your wallet to devnet.</b> Phantom: Settings › Developer Settings › Testnet Mode › Solana Devnet. Solflare: Settings › Network › Devnet.
+              </li>
+              <li>
+                <b>Get a little devnet SOL</b> for network fees at{" "}
+                <a href="https://faucet.solana.com" target="_blank" rel="noreferrer">faucet.solana.com</a>. One SOL covers hundreds of trades.
+              </li>
+              <li>
+                <b>Connect, then press "Get test {USDC_LABEL}"</b> at the top for 1,000 free test dollars (once an hour). Nothing here uses real money.
+              </li>
+            </ol>
+          </section>
+        )}
+
         <Ticket
           key={cur?.pda.toBase58() ?? "none"}
           market={cur}

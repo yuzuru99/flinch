@@ -103,6 +103,13 @@ button:disabled { cursor: not-allowed; opacity: 0.5; }
 .readout dt { font-size: 13px; color: var(--muted); }
 .readout dd { margin: 0; font: 700 22px/1.15 var(--disp); font-variant-numeric: tabular-nums; }
 
+/* first-visit guide */
+.start { margin-top: 18px; padding: 14px 18px; border: 1.5px dashed var(--ink); border-radius: 3px; }
+.start h2 { margin: 0 0 6px; font: 800 24px/1 var(--disp); }
+.start ol { margin: 0; padding-left: 22px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 28px; font-size: 14.5px; color: var(--muted); }
+.start b { color: var(--ink); }
+@media (max-width: 900px) { .start ol { grid-template-columns: 1fr; } }
+
 /* the console: two physical keys and the order slip between them */
 .console { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, 1fr); gap: 14px; margin-top: 18px; align-items: stretch; }
 .key {
