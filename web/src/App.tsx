@@ -17,7 +17,8 @@ import {
   type Tick,
 } from "./lib/data";
 import { marketState, minOutput, quoteSwap } from "./lib/pm";
-import Seismo from "./Seismo";
+import IceChart from "./IceChart";
+import { stamp as stampSfx } from "./lib/sfx";
 import Stats from "./Stats";
 import Api from "./Api";
 
@@ -203,6 +204,12 @@ export default function App() {
   const pFlinch = cur?.acc ? marketState(cur.acc, now).price : null;
   const fair = cur && startPx && lastPx ? fairFlinch(lastPx / startPx - 1, cur.thrPct / 100, cur.endTs - now, cur.endTs - cur.startTs) : null;
   const justEnded = !cur ? closed[0] : undefined;
+  // between rounds keep the round that just ended on the chart, with its result stamped on it
+  const shown = cur ?? (justEnded && now - justEnded.endTs < 120 ? justEnded : undefined);
+  const shownPx = shown ? priceBefore(tk, shown.startTs) : null;
+  const stamp = !cur && justEnded && now - justEnded.endTs < 120 ? justEnded.winner ?? "pending" : null;
+  const stampKey = stamp === "flinch" || stamp === "freeze" ? `${justEnded?.startTs}-${stamp}` : null;
+  useEffect(() => { if (stampKey) stampSfx(stampKey.endsWith("flinch") ? "flinch" : "freeze"); }, [stampKey]);
   const curHold = cur ? holdings.find((h) => h.market.pda.equals(cur.pda)) : undefined;
 
   useEffect(() => {
@@ -321,12 +328,17 @@ export default function App() {
               )}
             </h1>
             <div className="counter" aria-live="off">
-              <span>{cur ? clock(cur.endTs - now) : "–:––"}</span>
+              <span>{cur ? clock(cur.endTs - now) : "0:00"}</span>
             </div>
           </div>
 
           <div className="strip">
-            <Seismo ticks={tk} startTs={cur?.startTs ?? null} endTs={cur?.endTs ?? null} startPx={startPx} thr={cur ? cur.thrPct / 100 : null} now={now} />
+            <IceChart ticks={tk} startTs={shown?.startTs ?? null} endTs={shown?.endTs ?? null} startPx={shownPx} thr={shown ? shown.thrPct / 100 : null} now={now} />
+            {stamp && (
+              <div className={`stamp ${stamp}`} key={`${justEnded?.startTs}-${stamp}`} aria-live="polite">
+                {stamp === "flinch" ? "Flinched" : stamp === "freeze" ? "Froze" : "Settling…"}
+              </div>
+            )}
           </div>
 
           <dl className="readout">

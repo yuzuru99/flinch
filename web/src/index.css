@@ -94,7 +94,32 @@ button:disabled { cursor: not-allowed; opacity: 0.5; }
 .qrow h1 { margin: 0; font: 800 clamp(30px, 5vw, 56px)/0.98 var(--disp); letter-spacing: -0.005em; max-width: 20ch; text-wrap: balance; }
 .counter span { display: block; font: 900 clamp(64px, 11vw, 132px)/0.8 var(--disp); font-variant-numeric: tabular-nums; letter-spacing: -0.02em; color: var(--flinch); }
 
-.strip { margin: 18px -12px 0; border-top: 1.5px solid var(--ink); border-bottom: 1.5px solid var(--ink); }
+.strip { position: relative; overflow: hidden; margin: 18px -12px 0; border-top: 1.5px solid var(--ink); border-bottom: 1.5px solid var(--ink); }
+.sfx {
+  position: absolute; right: 10px; top: 8px; z-index: 2; display: inline-flex; align-items: center; gap: 6px;
+  font: 500 13px Archivo, sans-serif; color: var(--ink); background: var(--paper); border: 1.5px solid var(--ink);
+  border-radius: 999px; padding: 4px 10px 4px 8px; cursor: pointer;
+}
+.sfx[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
+.sfx:focus-visible { outline: 2px solid var(--flinch); outline-offset: 2px; }
+.stamp {
+  position: absolute; left: 50%; top: 50%; pointer-events: none;
+  font: 900 clamp(40px, 9vw, 96px)/1 "Big Shoulders Display", sans-serif; letter-spacing: 0.02em;
+  padding: 6px 22px 2px; border: 5px solid currentColor; border-radius: 6px;
+  transform: translate(-50%, -50%) rotate(-8deg); opacity: 0.88; mix-blend-mode: multiply;
+  animation: slam 0.42s cubic-bezier(.2,1.6,.4,1) both;
+}
+.stamp.flinch { color: var(--flinch); }
+.stamp.freeze { color: var(--freeze); }
+.stamp.pending { color: var(--muted); font-size: clamp(28px, 6vw, 56px); animation: none; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .stamp { mix-blend-mode: normal; } }
+:root[data-theme="dark"] .stamp { mix-blend-mode: normal; }
+@keyframes slam {
+  0% { transform: translate(-50%, -50%) rotate(-8deg) scale(2.6); opacity: 0; }
+  60% { opacity: 0.95; }
+  100% { transform: translate(-50%, -50%) rotate(-8deg) scale(1); opacity: 0.88; }
+}
+@media (prefers-reduced-motion: reduce) { .stamp { animation: none; } }
 .seismo { height: clamp(240px, 34vw, 380px); }
 
 .readout { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); margin: 0; }
