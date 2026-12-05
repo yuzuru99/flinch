@@ -26,9 +26,9 @@ const URL = process.env.URL || "http://localhost:4173/";
   await p.waitForSelector(".bal", { timeout: 20000 });
   console.log("balance shown:", await p.textContent(".bal"));
   if (process.argv[2] === "claim") {
-    await p.waitForSelector(".pos li.won button.go", { timeout: 120000 });
+    await p.waitForSelector(".pos li.won button.claim", { timeout: 120000 });
     console.log("won row:", (await p.textContent(".pos li.won")).trim());
-    await p.click(".pos li.won button.go");
+    await p.click(".pos li.won button.claim");
     await p.waitForSelector(".toast.ok, .toast.err", { timeout: 60000 });
     console.log("toast:", await p.textContent(".toast"));
     await p.waitForTimeout(15000);
@@ -38,7 +38,7 @@ const URL = process.env.URL || "http://localhost:4173/";
   }
   await p.fill("#amt", "10");
   await p.waitForTimeout(1500);
-  console.log("quote:", (await p.textContent(".payout")).trim());
+  console.log("quote:", (await p.textContent(".slip")).trim());
   await p.click("button.cta");
   await p.waitForSelector(".toast.ok, .toast.err", { timeout: 60000 });
   console.log("toast:", await p.textContent(".toast"));

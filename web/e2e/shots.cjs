@@ -15,7 +15,7 @@ const kp = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(path
     await p.waitForTimeout(2500);
     if (connect) { await p.getByRole("button", { name: /Select Wallet/i }).first().click(); await p.getByText("Flinch Demo Wallet").click(); }
     await p.waitForTimeout(8000);
-    await p.screenshot({ path: `/tmp/f2-${name}.png`, fullPage: true });
+    await p.screenshot({ path: `/tmp/f3-${name}.png`, fullPage: true });
     const over = await p.evaluate(() => document.documentElement.scrollWidth - innerWidth);
     console.log(name, "overflow", over, "errors", errs.slice(0, 3));
     await ctx.close();

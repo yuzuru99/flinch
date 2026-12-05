@@ -248,10 +248,10 @@ export default function App() {
     <div className="page">
       <header className="top">
         <a className="brand" href="#" aria-label="Flinch home">
-          <Glyph />
-          <span>flinch</span>
+          <span className="word">flinch</span>
+          <span className="tag">five-minute volatility markets</span>
         </a>
-        <span className={`net ${CLUSTER}`}>{CLUSTER === "devnet" ? "Devnet" : "Mainnet"}</span>
+        <span className={`stamp ${CLUSTER}`}>{CLUSTER === "devnet" ? "devnet" : "mainnet"}</span>
         <div className="grow" />
         {wallet.publicKey && usdc != null && (
           <span className="bal">
@@ -259,158 +259,144 @@ export default function App() {
           </span>
         )}
         {FAUCET && wallet.publicKey && (
-          <button className="ghost" onClick={faucet} disabled={busy === "faucet"}>
+          <button className="link" onClick={faucet} disabled={busy === "faucet"}>
             Get test {USDC_LABEL}
           </button>
         )}
         <WalletMultiButton />
       </header>
 
-      <nav className="assets" aria-label="Market">
-        {ASSETS.map((a) => (
-          <button key={a} className={a === asset ? "on" : ""} onClick={() => setAsset(a)} aria-pressed={a === asset}>
-            <span className={`coin ${a.toLowerCase()}`} aria-hidden="true">{a[0]}</span>
-            {a}
-            <small>{live[a] ? clock(live[a]!.endTs - now) : "next soon"}</small>
-          </button>
-        ))}
-      </nav>
+      <main>
+        <section className="recorder" aria-label={`${asset} round`}>
+          <div className="rhead">
+            <nav className="channels" aria-label="Market">
+              {ASSETS.map((a, i) => (
+                <button key={a} className={a === asset ? "on" : ""} onClick={() => setAsset(a)} aria-pressed={a === asset}>
+                  <span className="ch">ch{i + 1}</span>
+                  <b>{a}</b>
+                  <span className="t">{live[a] ? clock(live[a]!.endTs - now) : "next soon"}</span>
+                </button>
+              ))}
+            </nav>
+            <p className="round">
+              Round {roundNo ?? "–"} · {asset}/USD
+            </p>
+          </div>
 
-      <div className="layout">
-          <section className="market">
-            <div className="mhead">
-              <div>
-                <p className="kicker">
-                  {asset}/USD · 5-minute round{roundNo ? ` ${roundNo}` : ""}
-                </p>
-                <h1>
-                  {cur ? (
-                    <>
-                      Will {asset} move <b>{cur.thrPct.toFixed(3)}%</b> either way before {hhmm(cur.endTs)}?
-                    </>
-                  ) : justEnded && now - justEnded.endTs < 120 ? (
-                    <>
-                      Round {ofAsset.filter((m) => m.startTs <= justEnded.startTs).length} closed{" "}
-                      {justEnded.winner ? (
-                        <b className={justEnded.winner === "flinch" ? "fl" : "fz"}>{justEnded.winner === "flinch" ? "Flinch" : "Freeze"}</b>
-                      ) : (
-                        <>and is settling</>
-                      )}
-                      . The next one opens in a few seconds.
-                    </>
-                  ) : (
-                    <>The next {asset} round opens in a moment.</>
-                  )}
-                </h1>
-              </div>
-              <div className="timer" aria-live="off">
-                <span>{cur ? clock(cur.endTs - now) : "–:––"}</span>
-                <small>to settle</small>
-              </div>
+          <div className="qrow">
+            <h1>
+              {cur ? (
+                <>Will {asset} move {cur.thrPct.toFixed(3)}% either way before {hhmm(cur.endTs)}?</>
+              ) : justEnded && now - justEnded.endTs < 120 ? (
+                <>
+                  Round {ofAsset.filter((m) => m.startTs <= justEnded.startTs).length}{" "}
+                  {justEnded.winner ? (justEnded.winner === "flinch" ? "flinched." : "froze.") : "is settling."} Next round in a few seconds.
+                </>
+              ) : (
+                <>The next {asset} round opens in a moment.</>
+              )}
+            </h1>
+            <div className="counter" aria-live="off">
+              <span>{cur ? clock(cur.endTs - now) : "–:––"}</span>
             </div>
+          </div>
 
-            <div className="odds">
-              <div className="prob">
-                <b>{pFlinch == null ? "–" : `${Math.round(pFlinch * 100)}%`}</b>
-                <span>pool odds of a flinch</span>
-              </div>
-              <div className="fair">
-                <b>{fair == null ? "–" : `${Math.round(fair * 100)}%`}</b>
-                <span>fair odds right now</span>
-              </div>
-              <div className={`now ${outside ? "fl" : "fz"}`}>
-                <b>{move == null ? "–" : `${move >= 0 ? "+" : "−"}${Math.abs(move * 100).toFixed(3)}%`}</b>
-                <span>{move == null ? "waiting for prices" : outside ? "move so far: flinching" : "move so far: frozen"}</span>
-              </div>
-            </div>
-
+          <div className="strip">
             <Seismo ticks={tk} startTs={cur?.startTs ?? null} endTs={cur?.endTs ?? null} startPx={startPx} thr={cur ? cur.thrPct / 100 : null} now={now} />
+          </div>
 
-            <dl className="meta">
-              <div><dt>Start price</dt><dd>{fmtPx(asset, startPx)}</dd></div>
-              <div><dt>Last price</dt><dd>{fmtPx(asset, lastPx)}</dd></div>
-              <div><dt>Pool</dt><dd>{cur && pool[cur.key] != null ? `${fmtUsd(pool[cur.key], 0)} ${USDC_LABEL}` : "–"}</dd></div>
-              <div><dt>Flinch hit rate</dt><dd>{flinchRate == null ? "–" : `${Math.round(flinchRate * 100)}% of ${settled.length}`}</dd></div>
-            </dl>
-          </section>
+          <dl className="readout">
+            <div><dt>start</dt><dd>{fmtPx(asset, startPx)}</dd></div>
+            <div><dt>last</dt><dd>{fmtPx(asset, lastPx)}</dd></div>
+            <div className={outside ? "fl" : "fz"}><dt>move</dt><dd>{move == null ? "–" : `${move >= 0 ? "+" : "−"}${Math.abs(move * 100).toFixed(3)}%`}</dd></div>
+            <div><dt>pool says</dt><dd>{pFlinch == null ? "–" : `${Math.round(pFlinch * 100)}% flinch`}</dd></div>
+            <div><dt>fair odds</dt><dd>{fair == null ? "–" : `${Math.round(fair * 100)}% flinch`}</dd></div>
+            <div><dt>pool</dt><dd>{cur && pool[cur.key] != null ? `${fmtUsd(pool[cur.key], 0)} ${USDC_LABEL}` : "–"}</dd></div>
+          </dl>
+        </section>
 
-          <section className="card rounds">
-            <h2>Last rounds</h2>
-            {closed.length === 0 ? (
-              <p className="muted">No finished {asset} rounds yet.</p>
-            ) : (
+        <Ticket
+          key={cur?.pda.toBase58() ?? "none"}
+          market={cur}
+          pFlinch={pFlinch}
+          hold={curHold}
+          connected={!!wallet.publicKey}
+          usdc={usdc}
+          lowSol={sol != null && sol < 0.01}
+          busy={!!busy}
+          onTrade={trade}
+        />
+
+        <div className="lower">
+          <section className="tapebox">
+            <h2>The tape</h2>
+            <p className="muted small">
+              {settled.length ? `Flinch won ${settled.filter((m) => m.winner === "flinch").length} of the last ${settled.length} ${asset} rounds (${Math.round((flinchRate ?? 0) * 100)}%). Each mark opens the market on Solana Explorer.` : `No finished ${asset} rounds yet.`}
+            </p>
+            {closed.length > 0 && (
               <ol className="tape">
-                {closed.slice(0, 18).map((m) => (
+                {closed.slice(0, 36).reverse().map((m) => (
                   <li key={m.pda.toBase58()} className={m.winner ?? "pending"}>
-                    <a href={explorerAddr(m.pda.toBase58())} target="_blank" rel="noreferrer" title={`±${m.thrPct.toFixed(3)}% · open on Solana Explorer`}>
-                      <span>{m.winner === "flinch" ? "Flinch" : m.winner === "freeze" ? "Freeze" : "Settling"}</span>
-                      <small>{hhmm(m.endTs)}</small>
+                    <a href={explorerAddr(m.pda.toBase58())} target="_blank" rel="noreferrer" title={`${hhmm(m.endTs)} · ±${m.thrPct.toFixed(3)}% · ${m.winner ?? "settling"}`}>
+                      <i />
                     </a>
                   </li>
                 ))}
               </ol>
             )}
+            {closed.length > 0 && (
+              <p className="axis"><span>{hhmm(closed[Math.min(35, closed.length - 1)].endTs)}</span><span>{hhmm(closed[0].endTs)}</span></p>
+            )}
           </section>
 
-          <section className="card rules">
-            <h2>Rules</h2>
-            <p>
-              Resolves <b className="fl">Flinch</b> if {asset} ends the round at least the stated percentage above or below where it started; otherwise <b className="fz">Freeze</b>. The move is the median of four exchanges (Binance, OKX, Coinbase and Kraken), each measured from its last trade before the round's first second to its last trade before the deadline. At least three exchanges must report, so no single venue can decide a round. The chart above shows Binance for speed.
-            </p>
-            <p>
-              The line is set when the round opens, so both sides start near 50%: 0.59 × the EWMA of one-minute volatility × √5. On 30 days the rule had never seen, Flinch won 50.8% of rounds. While a round runs, the keeper trades the pool toward these fair odds every few seconds (up to 300 {USDC_LABEL} per round), so prices keep moving as the deadline nears instead of sitting at the opening 50%. Settlement runs automatically about ten seconds after the deadline, and the settle transaction records every exchange's prices in a memo so anyone can check them. Each winning share pays 1 {USDC_LABEL}.
-            </p>
-          </section>
-
-        <aside className="side">
-          <Ticket
-            key={cur?.pda.toBase58() ?? "none"}
-            market={cur}
-            pFlinch={pFlinch}
-            hold={curHold}
-            connected={!!wallet.publicKey}
-            usdc={usdc}
-            lowSol={sol != null && sol < 0.01}
-            busy={!!busy}
-            onTrade={trade}
-          />
-
-          {wallet.publicKey && (openH.length > 0 || wonH.length > 0) && (
-            <section className="card">
-              <h2>Your positions</h2>
+          <section className="slips">
+            <h2>Your slips</h2>
+            {!wallet.publicKey ? (
+              <p className="muted small">Connect a wallet to see your positions and claim winnings.</p>
+            ) : openH.length === 0 && wonH.length === 0 ? (
+              <p className="muted small">No open positions. Pick a side above.</p>
+            ) : (
               <ul className="pos">
                 {wonH.map((h) => (
                   <li key={h.market.pda.toBase58()} className="won">
-                    <div>
-                      <b>{h.market.asset} · {hhmm(h.market.endTs)}</b>
-                      <span>Won {fmtUsd((h.market.winner === "flinch" ? h.flinch : h.freeze) / 1e6)} {USDC_LABEL}</span>
-                    </div>
-                    <button className="go" disabled={!!busy} onClick={() => claim(h)}>Claim</button>
+                    <span>{h.market.asset} {hhmm(h.market.endTs)}</span>
+                    <b>won {fmtUsd((h.market.winner === "flinch" ? h.flinch : h.freeze) / 1e6)}</b>
+                    <button className="claim" disabled={!!busy} onClick={() => claim(h)}>Claim</button>
                   </li>
                 ))}
                 {openH.map((h) => (
                   <li key={h.market.pda.toBase58()}>
-                    <div>
-                      <b>{h.market.asset} · {hhmm(h.market.endTs)}</b>
-                      <span>
-                        {h.flinch > 0 && <em className="fl">{fmtUsd(h.flinch / 1e6)} Flinch</em>}
-                        {h.flinch > 0 && h.freeze > 0 && " · "}
-                        {h.freeze > 0 && <em className="fz">{fmtUsd(h.freeze / 1e6)} Freeze</em>}
-                      </span>
-                    </div>
-                    <small className="muted">{h.market.endTs > now ? `${clock(h.market.endTs - now)} left` : "settling…"}</small>
+                    <span>{h.market.asset} {hhmm(h.market.endTs)}</span>
+                    <b>
+                      {h.flinch > 0 && <em className="fl">{fmtUsd(h.flinch / 1e6)} flinch</em>}
+                      {h.flinch > 0 && h.freeze > 0 && " + "}
+                      {h.freeze > 0 && <em className="fz">{fmtUsd(h.freeze / 1e6)} freeze</em>}
+                    </b>
+                    <small className="muted">{h.market.endTs > now ? `${clock(h.market.endTs - now)} left` : "settling"}</small>
                   </li>
                 ))}
               </ul>
-            </section>
-          )}
-        </aside>
-      </div>
+            )}
+          </section>
+        </div>
+
+        <section className="rules">
+          <h2>How a round settles</h2>
+          <div className="cols">
+            <p>
+              <span className="fl">Flinch</span> wins if {asset} ends the round at least the stated percentage above or below where it started; otherwise <span className="fz">Freeze</span> wins, and each winning share pays 1 {USDC_LABEL}. The move is the median of four exchanges (Binance, OKX, Coinbase, Kraken), each measured from its last trade before the first second to its last trade before the deadline. Three must report, so no single venue decides a round; the chart shows Binance for speed.
+            </p>
+            <p>
+              The line is drawn when the round opens so both sides start at 50%: 0.59 × one-minute volatility (EWMA, two hours) × √5. On 30 days the rule had never seen, Flinch won 50.8% of rounds. During the round the keeper trades the pool toward the fair odds shown above, up to 300 {USDC_LABEL} per round. Settlement lands about ten seconds after the deadline, with every exchange's prices written into the transaction memo.
+            </p>
+          </div>
+        </section>
+      </main>
 
       <footer>
         <span>
-          Flinch runs on the <a href="https://predict-pm-amm.dev" target="_blank" rel="noreferrer">pm-AMM</a> by PREDICT · program{" "}
-          <a href={explorerAddr(PROGRAM_ID.toBase58())} target="_blank" rel="noreferrer">GV1F…N16y</a> · <a href="https://github.com/yuzuru99/flinch" target="_blank" rel="noreferrer">source</a>
+          Runs on the <a href="https://predict-pm-amm.dev" target="_blank" rel="noreferrer">pm-AMM</a> by PREDICT, program{" "}
+          <a href={explorerAddr(PROGRAM_ID.toBase58())} target="_blank" rel="noreferrer">GV1F…N16y</a>. <a href="https://github.com/yuzuru99/flinch" target="_blank" rel="noreferrer">Source on GitHub</a>.
         </span>
         {loadErr && <span className="err">RPC: {loadErr.slice(0, 80)}</span>}
       </footer>
@@ -462,80 +448,86 @@ function Ticket(props: {
   else if (closing) cta = "Round is closing";
   else if (tooMuch) cta = mode === "buy" ? `Not enough ${USDC_LABEL}` : `You hold ${fmtUsd(owned)} ${sideName(side)}`;
 
+  const key = (s: Side) => (
+    <button
+      role="radio"
+      aria-checked={side === s}
+      className={`key ${s} ${side === s ? "on" : ""}`}
+      onClick={() => {
+        setSide(s);
+        if (mode === "sell") {
+          const o = hold ? (s === "flinch" ? hold.flinch : hold.freeze) / 1e6 : 0;
+          setAmount(o > 0 ? String(Math.floor(o * 100) / 100) : "");
+        }
+      }}
+    >
+      <span className="nm">{sideName(s)}</span>
+      <span className="pr">{price(s)}</span>
+      <span className="ds">{s === "flinch" ? "the line gets crossed" : "it stays inside the line"}</span>
+    </button>
+  );
+
   return (
-    <section className="ticket">
-      <div className="modes" role="tablist" aria-label="Order type">
-        {(["buy", "sell"] as const).map((m) => (
-          <button key={m} role="tab" aria-selected={mode === m} className={mode === m ? "on" : ""} onClick={() => { setMode(m); if (m === "sell") setAmount(owned > 0 ? String(Math.floor(owned * 100) / 100) : ""); else setAmount("10"); }}>
-            {m === "buy" ? "Buy" : "Sell"}
-          </button>
-        ))}
-      </div>
-      <div className="outcomes" role="radiogroup" aria-label="Outcome">
-        {(["flinch", "freeze"] as const).map((s) => (
-          <button key={s} role="radio" aria-checked={side === s} className={`oc ${s} ${side === s ? "on" : ""}`} onClick={() => { setSide(s); if (mode === "sell") { const o = hold ? (s === "flinch" ? hold.flinch : hold.freeze) / 1e6 : 0; setAmount(o > 0 ? String(Math.floor(o * 100) / 100) : ""); } }}>
-            <span>{sideName(s)}</span>
-            <b>{price(s)}</b>
-          </button>
-        ))}
-      </div>
-      <label htmlFor="amt" className="lab">
-        <span>{mode === "buy" ? "Amount" : "Shares"}</span>
-        {limit != null && connected && (
-          <button className="max" onClick={() => setAmount(String(Math.floor(limit * 100) / 100))}>
-            {mode === "buy" ? `Balance ${fmtUsd(limit)}` : `Held ${fmtUsd(limit)}`}
-          </button>
-        )}
-      </label>
-      <div className="amt">
-        <input id="amt" inputMode="decimal" value={amount} placeholder="0" onChange={(e) => setAmount(e.target.value.replace(/[^0-9.]/g, ""))} />
-        <span>{mode === "buy" ? USDC_LABEL : "shares"}</span>
-      </div>
-      {mode === "buy" && (
-        <div className="chips">
-          {[5, 10, 25, 50].map((v) => (
-            <button key={v} className="chip" onClick={() => setAmount(String(v))}>+{v}</button>
+    <section className="console" role="radiogroup" aria-label="Pick a side">
+      {key("flinch")}
+      <div className="order">
+        <div className="modes" role="tablist" aria-label="Order type">
+          {(["buy", "sell"] as const).map((m) => (
+            <button key={m} role="tab" aria-selected={mode === m} className={mode === m ? "on" : ""} onClick={() => { setMode(m); if (m === "sell") setAmount(owned > 0 ? String(Math.floor(owned * 100) / 100) : ""); else setAmount("10"); }}>
+              {m === "buy" ? "Buy" : "Sell"}
+            </button>
           ))}
+          {limit != null && connected && (
+            <button className="max" onClick={() => setAmount(String(Math.floor(limit * 100) / 100))}>
+              {mode === "buy" ? `balance ${fmtUsd(limit)}` : `held ${fmtUsd(limit)}`}
+            </button>
+          )}
         </div>
-      )}
-      <div className="payout">
-        {mode === "buy" ? (
-          <>
-            <span>To win</span>
-            <b className={side === "flinch" ? "fl" : "fz"}>{out == null ? "–" : `${fmtUsd(out)} ${USDC_LABEL}`}</b>
-            <small>{out && amt ? `${fmtUsd(out)} shares at ${Math.round((amt / out) * 100)}¢ average, after the 2% pool fee and price impact.` : "Each winning share pays 1."}</small>
-          </>
+        <div className="amt">
+          <input id="amt" aria-label={mode === "buy" ? "Amount" : "Shares"} inputMode="decimal" value={amount} placeholder="0" onChange={(e) => setAmount(e.target.value.replace(/[^0-9.]/g, ""))} />
+          <span>{mode === "buy" ? USDC_LABEL : "shares"}</span>
+        </div>
+        {mode === "buy" && (
+          <div className="chips">
+            {[5, 10, 25, 50].map((v) => (
+              <button key={v} className="chip" onClick={() => setAmount(String(v))}>{v}</button>
+            ))}
+          </div>
+        )}
+        <p className="slip">
+          {mode === "buy" ? (
+            out == null ? "Each winning share pays 1." : <>Pays <b className={side === "flinch" ? "fl" : "fz"}>{fmtUsd(out)} {USDC_LABEL}</b> if it {side === "flinch" ? "flinches" : "freezes"}. {fmtUsd(out)} shares at {Math.round((amt / out) * 100)}¢, after the 2% fee and price impact.</>
+          ) : out == null ? (
+            "Sell back to the pool any time before the deadline."
+          ) : (
+            <>You receive <b>{fmtUsd(out)} {USDC_LABEL}</b> now.</>
+          )}
+        </p>
+        {connected && lowSol && (
+          <p className="warn">
+            Your wallet needs a little {CLUSTER === "devnet" ? "devnet " : ""}SOL for network fees (about 0.01).{" "}
+            {CLUSTER === "devnet" && <a href="https://faucet.solana.com" target="_blank" rel="noreferrer">Get some free</a>}
+          </p>
+        )}
+        {connected ? (
+          <button
+            className={`cta ${side}`}
+            disabled={!market || closing || !(amt > 0) || tooMuch || busy || !q}
+            onClick={() => {
+              if (!market) return;
+              const exact = hold ? (side === "flinch" ? hold.flinch : hold.freeze) : 0;
+              // "sell all" sends the exact raw balance so no dust is left behind
+              const raw = mode === "sell" && exact > 0 && amt >= Math.floor(owned * 100) / 100 ? exact : Math.floor(amt * 1e6);
+              onTrade(mode, side, raw, market);
+            }}
+          >
+            {cta}
+          </button>
         ) : (
-          <>
-            <span>You receive</span>
-            <b>{out == null ? "–" : `${fmtUsd(out)} ${USDC_LABEL}`}</b>
-            <small>Sell back to the pool any time before the deadline.</small>
-          </>
+          <WalletMultiButton>Connect wallet to trade</WalletMultiButton>
         )}
       </div>
-      {connected && lowSol && (
-        <p className="warn">
-          Your wallet needs a little {CLUSTER === "devnet" ? "devnet " : ""}SOL for network fees (about 0.01).{" "}
-          {CLUSTER === "devnet" && <a href="https://faucet.solana.com" target="_blank" rel="noreferrer">Get some free</a>}
-        </p>
-      )}
-      {connected ? (
-        <button
-          className={`cta ${side}`}
-          disabled={!market || closing || !(amt > 0) || tooMuch || busy || !q}
-          onClick={() => {
-            if (!market) return;
-            const exact = hold ? (side === "flinch" ? hold.flinch : hold.freeze) : 0;
-            // "sell all" sends the exact raw balance so no dust is left behind
-            const raw = mode === "sell" && exact > 0 && amt >= Math.floor(owned * 100) / 100 ? exact : Math.floor(amt * 1e6);
-            onTrade(mode, side, raw, market);
-          }}
-        >
-          {cta}
-        </button>
-      ) : (
-        <WalletMultiButton>Connect wallet to trade</WalletMultiButton>
-      )}
+      {key("freeze")}
     </section>
   );
 }
@@ -556,12 +548,4 @@ function fairFlinch(moveNow: number, thr: number, secsLeft: number, duration: nu
   if (secsLeft <= 0) return Math.abs(moveNow) >= thr ? 1 : 0;
   const sd = (thr / 0.6745) * Math.sqrt(secsLeft / Math.max(duration, 1));
   return normCdf((-thr - moveNow) / sd) + 1 - normCdf((thr - moveNow) / sd);
-}
-
-function Glyph() {
-  return (
-    <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true">
-      <path d="M1 11h5l2-6 3 12 3-9 2 3h5" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
 }

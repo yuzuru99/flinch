@@ -17,6 +17,16 @@ export default function Seismo(props: { ticks: Tick[]; startTs: number | null; e
     const g = cv.getContext("2d")!;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, W, H);
+    // engineering paper: minor squares every 12 px, a heavier line every fifth
+    const step = 12;
+    for (let i = 0, x = 0; x <= W; i++, x += step) {
+      g.strokeStyle = i % 5 === 0 ? col("--grid-major") : col("--grid");
+      g.lineWidth = 1; g.beginPath(); g.moveTo(Math.round(x) + 0.5, 0); g.lineTo(Math.round(x) + 0.5, H); g.stroke();
+    }
+    for (let i = 0, y = H; y >= 0; i++, y -= step) {
+      g.strokeStyle = i % 5 === 0 ? col("--grid-major") : col("--grid");
+      g.beginPath(); g.moveTo(0, Math.round(y) + 0.5); g.lineTo(W, Math.round(y) + 0.5); g.stroke();
+    }
 
     const { ticks, startTs, endTs, startPx, thr, now } = props;
     const t1 = endTs ?? now + 60;
@@ -41,20 +51,20 @@ export default function Seismo(props: { ticks: Tick[]; startTs: number | null; e
       const yU = Y(startPx * (1 + thr)), yD = Y(startPx * (1 - thr));
       g.fillStyle = col("--band");
       g.fillRect(X(startTs), yU, X(t1) - X(startTs), yD - yU);
-      g.strokeStyle = col("--flinch"); g.lineWidth = 1; g.setLineDash([5, 5]);
+      g.strokeStyle = col("--flinch"); g.lineWidth = 1.5;
       for (const y of [yU, yD]) { g.beginPath(); g.moveTo(X(startTs), y); g.lineTo(X(t1), y); g.stroke(); }
-      g.setLineDash([]);
-      g.strokeStyle = col("--line-strong"); g.beginPath(); g.moveTo(X(startTs), Y(startPx)); g.lineTo(X(t1), Y(startPx)); g.stroke();
-      g.fillStyle = col("--muted"); g.font = "12px var(--sans)";
-      g.fillText(`+${(thr * 100).toFixed(3)}%`, X(t1) - 62, yU - 6);
-      g.fillText(`−${(thr * 100).toFixed(3)}%`, X(t1) - 62, yD + 15);
-      // start marker
-      g.strokeStyle = col("--line"); g.beginPath(); g.moveTo(X(startTs), T); g.lineTo(X(startTs), H - B); g.stroke();
+      g.strokeStyle = col("--muted"); g.lineWidth = 1; g.setLineDash([2, 4]);
+      g.beginPath(); g.moveTo(X(startTs), Y(startPx)); g.lineTo(X(t1), Y(startPx)); g.stroke(); g.setLineDash([]);
+      g.fillStyle = col("--flinch"); g.font = "700 15px 'Big Shoulders Display', sans-serif";
+      g.fillText(`+${(thr * 100).toFixed(3)}%`, X(t1) - 66, yU - 6);
+      g.fillText(`−${(thr * 100).toFixed(3)}%`, X(t1) - 66, yD + 17);
+      g.strokeStyle = col("--ink"); g.lineWidth = 1.5; g.beginPath(); g.moveTo(X(startTs), T); g.lineTo(X(startTs), H - B); g.stroke();
+      g.fillStyle = col("--muted"); g.font = "13px Archivo, sans-serif"; g.fillText("start", X(startTs) + 5, H - B - 4);
     }
-    // now marker
+    // the pen arm
     if (now < t1) {
-      g.strokeStyle = col("--line"); g.setLineDash([2, 4]);
-      g.beginPath(); g.moveTo(X(now), T); g.lineTo(X(now), H - B); g.stroke(); g.setLineDash([]);
+      g.strokeStyle = col("--muted"); g.lineWidth = 1;
+      g.beginPath(); g.moveTo(X(now) + 0.5, 0); g.lineTo(X(now) + 0.5, H); g.stroke();
     }
     // trace: coloured by whether it sits outside the band
     g.lineWidth = 2.2; g.lineJoin = "round"; g.lineCap = "round";
@@ -62,12 +72,14 @@ export default function Seismo(props: { ticks: Tick[]; startTs: number | null; e
       const a = vis[i - 1], b = vis[i];
       const out = !!(startPx && thr && startTs != null && b.t > startTs && Math.abs(b.p / startPx - 1) >= thr);
       const pre = startTs != null && b.t <= startTs;
-      g.strokeStyle = pre ? col("--muted") : out ? col("--flinch") : col("--ink");
+      g.strokeStyle = pre ? col("--muted") : out ? col("--flinch") : col("--freeze");
       g.beginPath(); g.moveTo(X(a.t), Y(a.p)); g.lineTo(X(b.t), Y(b.p)); g.stroke();
     }
     const last = vis[vis.length - 1];
-    g.fillStyle = col("--ink");
-    g.beginPath(); g.arc(X(last.t), Y(last.p), 3.5, 0, Math.PI * 2); g.fill();
+    // pen tip
+    const px = X(last.t), py = Y(last.p);
+    g.fillStyle = col("--flinch");
+    g.beginPath(); g.moveTo(px, py); g.lineTo(px + 9, py - 5); g.lineTo(px + 9, py + 5); g.closePath(); g.fill();
   });
 
   return (
