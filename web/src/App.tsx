@@ -30,6 +30,14 @@ const hhmm = (ts: number) => new Date(ts * 1000).toLocaleTimeString([], { hour: 
 const sideName = (s: Side) => (s === "flinch" ? "Flinch" : "Freeze");
 
 type Side = "flinch" | "freeze";
+
+const SITE = "https://flinch-taupe.vercel.app";
+function shareUrl(h: Holding) {
+  const won = (h.market.winner === "flinch" ? h.flinch : h.freeze) / 1e6;
+  const verb = h.market.winner === "flinch" ? "flinched" : "froze";
+  const text = `Called it on Flinch: ${h.market.asset} ${verb} in the ${hhmm(h.market.endTs)} round (line ±${h.market.thrPct.toFixed(3)}%). Won ${fmtUsd(won)} test USDC.\n\nA new five-minute volatility market on Solana every round, priced by the pm-AMM:`;
+  return `https://x.com/intent/post?text=${encodeURIComponent(text)}&url=${encodeURIComponent(SITE)}`;
+}
 type Toast = { kind: "ok" | "err" | "info"; text: string; sig?: string } | null;
 
 export default function App() {
@@ -395,7 +403,10 @@ export default function App() {
                   <li key={h.market.pda.toBase58()} className="won">
                     <span>{h.market.asset} {hhmm(h.market.endTs)}</span>
                     <b>won {fmtUsd((h.market.winner === "flinch" ? h.flinch : h.freeze) / 1e6)}</b>
-                    <button className="claim" disabled={!!busy} onClick={() => claim(h)}>Claim</button>
+                    <span className="acts">
+                      <a className="share" href={shareUrl(h)} target="_blank" rel="noreferrer">Share</a>
+                      <button className="claim" disabled={!!busy} onClick={() => claim(h)}>Claim</button>
+                    </span>
                   </li>
                 ))}
                 {openH.map((h) => (

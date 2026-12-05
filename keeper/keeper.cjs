@@ -281,7 +281,7 @@ async function main() {
   const settled = new Set(); // resolved in this run (the cached list can lag one refresh)
   const claimTries = {}; // pda -> failed recycle attempts
   const snapTry = {}; // pda -> last start-snapshot attempt
-  const pkAt = {}, pkSpent = {}; // price keeper: last check, raw USDC spent per round
+  const pkAt = {}, pkSpent = {}, pkClaim = {}; // price keeper: last check, raw USDC spent, last residual claim
   const STATE = path.join(path.dirname(KEYPAIR), "..", `state-${CLUSTER}.json`);
   let claimed = new Set();
   let starts = {}; // pda -> venue snapshot at start_ts (taken right after the round opens)
@@ -401,10 +401,28 @@ async function main() {
             if (Math.abs(fair - st.price) < PRICE_GAP) continue;
             const target = Math.min(0.98, Math.max(0.02, fair));
             const tr = PM.tradeToPrice(st, target);
+            const H = await HELPERS;
+            // 1) fee-free first: YES/NO tokens the keeper holds as the pool's LP (residuals released
+            //    as liquidity decays) or from earlier price-keeping trades, swapped YES<->NO.
+            if (!pkClaim[key] || t - pkClaim[key] >= 30) {
+              pkClaim[key] = t;
+              await client.send.claimLpResiduals(x.pda).catch(() => {});
+            }
+            const tokMint = tr.tokenDir === "noToYes" ? client.noMint(x.pda) : client.yesMint(x.pda);
+            let held = 0;
+            try { held = Number((await conn.getTokenAccountBalance(getAssociatedTokenAddressSync(tokMint, kp.publicKey))).value.amount); } catch {}
+            const tokAmt = Math.min(held, tr.tokens, Math.round(PRICE_STEP * 1e6));
+            if (tokAmt >= 100_000) {
+              const acc2 = await client.fetchMarket(x.pda);
+              const q2 = H.quoteSwap(acc2, tr.tokenDir, tokAmt, now());
+              const sig2 = await client.send.swap(x.pda, tr.tokenDir, tokAmt, H.minOutput(q2, 300));
+              log(`price ${x.meta.asset} pool ${(st.price * 100).toFixed(1)}% -> fair ${(fair * 100).toFixed(1)}%: ${tr.tokenDir} ${(tokAmt / 1e6).toFixed(2)} (fee-free) tx=${sig2}`);
+              continue;   // re-check next cycle; USDC only if tokens run out
+            }
+            // 2) otherwise buy with USDC (2% fee, half of it back to the keeper as creator)
             const left = Math.round(PRICE_BUDGET * 1e6) - (pkSpent[key] || 0);
             const amount = Math.min(tr.amount, left, Math.round(PRICE_STEP * 1e6));
             if (amount < 500_000) continue;
-            const H = await HELPERS;
             const q = H.quoteSwap(acc, tr.dir, amount, now());
             const sig = await client.send.swap(x.pda, tr.dir, amount, H.minOutput(q, 300));
             pkSpent[key] = (pkSpent[key] || 0) + amount;

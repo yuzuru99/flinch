@@ -23,17 +23,19 @@ function invPhi(p) {
 }
 
 /**
- * USDC (raw, fee included) to spend so the YES price moves to `target`, and the direction.
+ * USDC (raw, fee included) to spend so the YES price moves to `target`, and the direction; also the
+ * equivalent fee-free token swap (YES→NO or NO→YES) and how many tokens it takes.
  * Buying YES adds NO to the pool: y' = L·base(u*). Buying NO adds YES: x' = L·(base(u*) − u*).
  */
 function tradeToPrice(s, target) {
   const u = invPhi(target);
   if (target > s.price) {
-    const d = s.L * base(u) - s.y;
-    return { dir: "usdcToYes", amount: Math.ceil(Math.max(0, d) / (1 - FEE)) };
+    const d = Math.max(0, s.L * base(u) - s.y);
+    // same move with tokens: NO in for YES out (fee-free), d NO tokens
+    return { dir: "usdcToYes", amount: Math.ceil(d / (1 - FEE)), tokenDir: "noToYes", tokens: Math.ceil(d) };
   }
-  const d = s.L * (base(u) - u) - s.x;
-  return { dir: "usdcToNo", amount: Math.ceil(Math.max(0, d) / (1 - FEE)) };
+  const d = Math.max(0, s.L * (base(u) - u) - s.x);
+  return { dir: "usdcToNo", amount: Math.ceil(d / (1 - FEE)), tokenDir: "yesToNo", tokens: Math.ceil(d) };
 }
 
 const normCdf = (z) => capitalPhi(z);
