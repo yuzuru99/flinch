@@ -168,14 +168,26 @@ export async function createIxs(c: PmAmmClient, me: PublicKey, p: { asset: Asset
   return { pda, ixs };
 }
 
-/** Stake on an existing bet, with the app fee. */
-export async function joinIxs(c: PmAmmClient, me: PublicKey, b: Bet, side: Side, amount: number) {
-  return [
+/** In a 1v1 challenge the invited player pays the creator half the launch deposit, once, so the
+ * bet's rent is split evenly between the two. */
+export const splitsDeposit = (b: Bet, me: string, alreadyStaked: boolean, side: Side) => {
+  const creatorSide: Side | null = b.yes > 0 && b.no === 0 ? "flinch" : b.no > 0 && b.yes === 0 ? "freeze" : null;
+  return b.allowlist.length > 0 && me !== b.creator && !alreadyStaked && creatorSide != null && side !== creatorSide;
+};
+export const DEPOSIT_SHARE_SOL = LAUNCH_DEPOSIT_SOL / 2;
+
+/** Stake on an existing bet, with the app fee (and, for the invited 1v1 player, half the deposit). */
+export async function joinIxs(c: PmAmmClient, me: PublicKey, b: Bet, side: Side, amount: number, alreadyStaked = false) {
+  const ixs = [
     ComputeBudgetProgram.setComputeUnitLimit({ units: 300_000 }),
     await c.ix.betCommit({ signer: me, betVault: b.pda, side: side === "flinch" ? "yes" : "no", amount }),
     createAssociatedTokenAccountIdempotentInstruction(me, ata(RESOLVER), RESOLVER, USDC_MINT),
     createTransferCheckedInstruction(ata(me), USDC_MINT, ata(RESOLVER), me, fee(amount), 6),
   ];
+  if (splitsDeposit(b, me.toBase58(), alreadyStaked, side)) {
+    ixs.push(SystemProgram.transfer({ fromPubkey: me, toPubkey: new PublicKey(b.creator), lamports: Math.round(DEPOSIT_SHARE_SOL * LAMPORTS_PER_SOL) }));
+  }
+  return ixs;
 }
 
 // ---------- proof: the resolve transaction's memo ----------

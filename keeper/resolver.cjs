@@ -18,7 +18,8 @@ const { Connection, Keypair, PublicKey, SystemProgram, TransactionInstruction, C
 const { AnchorProvider, Wallet } = require("@anchor-lang/core");
 const { PmAmmClient, decodeName } = require("@pm-amm/sdk");
 const bs58 = (() => { const m = require("bs58"); return m.default || m; })();
-const { snapshot, median } = require("./venues.cjs");
+const { snapshot, median, getJson } = require("./venues.cjs");
+const { getAssociatedTokenAddressSync } = require("@solana/spl-token");
 
 const CLUSTER = process.env.CLUSTER || "devnet";
 const RPC_URL = process.env.RPC_URL || (CLUSTER === "mainnet" ? "https://api.mainnet-beta.solana.com" : "https://api.devnet.solana.com");
@@ -32,6 +33,9 @@ const MIN_MINUTES = 5, MAX_MINUTES = 1440;
 const MIN_GRACE = 600;          // void_grace_secs the vault must allow, so a resolver hiccup never strands a bet
 const LAUNCH_SLACK = 25;        // a market must leave at least this many seconds after staking closes to launch in
 const MEMO_PROGRAM = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+// Rent rebate: after a bet Flinch launched settles, half of the app fees that bet actually paid go
+// back to the creator in SOL, up to the deposit. Flinch never pays out more than the bet brought in.
+const REBATE_SHARE = Number(process.env.REBATE_SHARE || 0.5);
 const NAME_RE = /^Flinch (BTC|ETH|SOL) ([0-9]+(?:\.[0-9]+)?)% ([0-9]+)m$/;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -103,6 +107,38 @@ async function main() {
     const sig = await memoTx([SystemProgram.transfer({ fromPubkey: me, toPubkey: v.authority, lamports })], `flinch:deposit-refund|${key}|${why}`);
     r.depositRefunded = sig; save();
     log(`deposit back ${lamports / 1e9} SOL to ${v.authority.toBase58()} for ${key} (${why}) tx=${sig}`);
+  }
+
+  /** App fees (raw USDC) this vault's stake transactions actually paid to our USDC account. */
+  async function feesPaid(pda) {
+    const myAta = getAssociatedTokenAddressSync(USDC_MINT, me, true).toBase58();
+    let raw = 0;
+    const sigs = (await conn.getSignaturesForAddress(pda, { limit: 200 })).filter((x) => !x.err);
+    for (const x of sigs) {
+      const tx = await conn.getParsedTransaction(x.signature, { maxSupportedTransactionVersion: 0 });
+      const ixs = (tx && tx.transaction.message.instructions) || [];
+      // only stake transactions: one that calls bet_commit on this program
+      if (!ixs.some((ix) => ix.programId && ix.programId.equals(PROGRAM_ID))) continue;
+      for (const ix of ixs) {
+        const q = ix.parsed;
+        if (ix.program === "spl-token" && q && q.type === "transferChecked" && q.info.destination === myAta && q.info.mint === USDC_MINT.toBase58()) raw += Number(q.info.tokenAmount.amount);
+      }
+    }
+    return raw;
+  }
+
+  async function rebateRent(key, v) {
+    const r = rec(key);
+    if (r.rebated !== undefined || !r.launchedByMe || !r.deposit) return;
+    const fee = await feesPaid(new PublicKey(key));
+    const sol = Number((await getJson("https://data-api.binance.vision/api/v3/ticker/price?symbol=SOLUSDT")).price);
+    const lamports = Math.min(r.deposit.lamports, Math.floor((fee / 1e6) * REBATE_SHARE / sol * LAMPORTS_PER_SOL));
+    if (lamports < 10000) { r.rebated = 0; save(); return; } // not worth a transaction
+    if (READ_ONLY) { log(`[ro] would rebate ${lamports / 1e9} SOL for ${key}`); return; }
+    const sig = await memoTx([SystemProgram.transfer({ fromPubkey: me, toPubkey: v.authority, lamports })],
+      `flinch:rent-rebate|${key}|fees=${(fee / 1e6).toFixed(2)}|share=${REBATE_SHARE}|sol=${sol.toFixed(2)}`);
+    r.rebated = lamports; save();
+    log(`rent rebate ${lamports / 1e9} SOL to ${v.authority.toBase58()} for ${key} (fees ${(fee / 1e6).toFixed(2)}, SOL $${sol.toFixed(2)}) tx=${sig}`);
   }
 
   async function scan() {
@@ -203,6 +239,7 @@ async function main() {
               log(`settled ${key} tx=${sig}`);
             }
           }
+          await rebateRent(key, v);
           r.done = "settled"; save();
         } catch (e) {
           log(`${key}: ${short(e)}`);

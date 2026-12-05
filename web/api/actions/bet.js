@@ -160,13 +160,17 @@ export default async function handler(req, res) {
       createAssociatedTokenAccountIdempotentInstruction(account, ata(RESOLVER), RESOLVER, USDC),
       createTransferCheckedInstruction(ata(account), USDC, ata(RESOLVER), account, fee(amount), 6),
     );
+    // 1v1: the invited player pays the creator half the launch deposit on first joining the other side
+    const already = await conn.getAccountInfo(positionPda(key, account)).then((a) => !!a).catch(() => false);
+    const creatorSide = bet.yes > 0 && bet.no === 0 ? "flinch" : bet.no > 0 && bet.yes === 0 ? "freeze" : null;
+    const split = bet.allowlist.length > 0 && !account.equals(bet.creator) && !already && creatorSide != null && side !== creatorSide;
+    if (split) tx.add(SystemProgram.transfer({ fromPubkey: account, toPubkey: bet.creator, lamports: 15_000_000 }));
     tx.feePayer = account;
     tx.recentBlockhash = (await conn.getLatestBlockhash("confirmed")).blockhash;
-    const already = await conn.getAccountInfo(positionPda(key, account)).then((a) => !!a).catch(() => false);
     return res.status(200).json({
       type: "transaction",
       transaction: tx.serialize({ requireAllSignatures: false, verifySignatures: false }).toString("base64"),
-      message: `${already ? "Added" : "Staked"} ${usd(amount)} ${LABEL} on ${side === "flinch" ? "Flinch" : "Freeze"} (+${usd(fee(amount))} fee). Follow it at ${origin}/b/${key.toBase58()}`,
+      message: `${already ? "Added" : "Staked"} ${usd(amount)} ${LABEL} on ${side === "flinch" ? "Flinch" : "Freeze"} (+${usd(fee(amount))} fee${split ? ", +0.015 SOL to the creator: your half of the bet's rent" : ""}). Follow it at ${origin}/b/${key.toBase58()}`,
     });
   } catch (e) {
     return fail(res, 500, `Could not build the transaction: ${String(e.message || e).slice(0, 160)}`);

@@ -8,7 +8,7 @@ import { ASSETS, CLUSTER, FAUCET, LAUNCH_DEPOSIT_SOL, PROGRAM_ID, RESOLVER, USDC
 import { verifyProof, type Verdict } from "./lib/verify";
 import { fetchTicks, priceBefore, readClient, usdcBalance, type Tick } from "./lib/data";
 import {
-  CREATOR_LAUNCH_AFTER, createIxs, fee, fetchBets, fetchProof, fetchStakes, joinIxs, marketTimes, payout, phaseOf, scanBets,
+  CREATOR_LAUNCH_AFTER, DEPOSIT_SHARE_SOL, splitsDeposit, createIxs, fee, fetchBets, fetchProof, fetchStakes, joinIxs, marketTimes, payout, phaseOf, scanBets,
   type Bet, type MarketTimes, type Phase, type Proof, type Side, type Stake,
 } from "./lib/bets";
 import IceChart from "./IceChart";
@@ -184,7 +184,7 @@ export default function App() {
   }
   async function join(b: Bet, side: Side, amount: number) {
     if (!signer || !wallet.publicKey) return;
-    const ixs = await joinIxs(signer, wallet.publicKey, b, side, amount);
+    const ixs = await joinIxs(signer, wallet.publicKey, b, side, amount, stakes.some((x) => x.bet.key === b.key));
     await act(`Stake ${usd(amount)} ${USDC_LABEL} on ${sideName(side)}`, () => signer.sendIxs(ixs));
   }
   const claim = (b: Bet, label: string) => signer && act(label, () => signer.send.claimBet(b.pda));
@@ -277,7 +277,7 @@ function Home({ bets, ctx, onCreate }: { bets: Bet[]; ctx: Ctx; onCreate: (p: Pa
         </p>
       </section>
 
-      <CreateCard ctx={ctx} onCreate={onCreate} />
+      <CreateCard ctx={ctx} onCreate={onCreate} open={open} />
 
       <MyBets ctx={ctx} />
 
@@ -402,7 +402,7 @@ function StakeAction({ s, ctx, compact }: { s: Stake; ctx: Ctx; compact?: boolea
 const MINUTES = [5, 15, 30, 60];
 const STARTS = [{ s: 120, l: "2 min" }, { s: 600, l: "10 min" }, { s: 3600, l: "1 hour" }, { s: 86400, l: "1 day" }];
 
-function CreateCard({ ctx, onCreate }: { ctx: Ctx; onCreate: (p: { asset: Asset; thrPct: number; minutes: number; startsInSecs: number; side: Side; amount: number; opponent?: PublicKey }) => void }) {
+function CreateCard({ ctx, onCreate, open }: { ctx: Ctx; open: Bet[]; onCreate: (p: { asset: Asset; thrPct: number; minutes: number; startsInSecs: number; side: Side; amount: number; opponent?: PublicKey }) => void }) {
   const [asset, setAsset] = useState<Asset>("BTC");
   const [minutes, setMinutes] = useState(5);
   const [startsIn, setStartsIn] = useState(600);
@@ -484,8 +484,21 @@ function CreateCard({ ctx, onCreate }: { ctx: Ctx; onCreate: (p: { asset: Asset;
         {who === "wallet" && <input className="opp" placeholder="Opponent's wallet address" value={opp} onChange={(e) => setOpp(e.target.value)} />}
       </div>
 
+      {who === "anyone" && (() => {
+        // the same question already open to anyone: joining it costs no deposit, and bets that share a vault share its rent
+        const same = open.filter((x) => x.asset === asset && x.minutes === minutes && !x.allowlist.length && x.commitEnd - ctx.now > 60 && x.creator !== ctx.me);
+        if (!same.length) return null;
+        const x = same[0];
+        return (
+          <p className="samebet small">
+            A {x.asset} {x.minutes}-minute bet is already open: line ±{x.thrPct.toFixed(3)}%, starts in {clock(x.commitEnd - ctx.now)}, pot {usd(x.yes + x.no)} {USDC_LABEL}.{" "}
+            <a href={`#b/${x.key}`}>Join it instead</a> and skip the {LAUNCH_DEPOSIT_SOL} SOL deposit.
+          </p>
+        );
+      })()}
+
       <p className="cost small">
-        You stake {fmt(amt || 0)} {USDC_LABEL} on <b className={side === "flinch" ? "fl" : "fz"}>{sideName(side)}</b> plus a {fmt(fee(raw) / 1e6)} fee, and send a {LAUNCH_DEPOSIT_SOL} SOL launch deposit that pays the bet's rent. If nobody takes the other side, your stake and the deposit come back.
+        You stake {fmt(amt || 0)} {USDC_LABEL} on <b className={side === "flinch" ? "fl" : "fz"}>{sideName(side)}</b> plus a {fmt(fee(raw) / 1e6)} fee, and send a {LAUNCH_DEPOSIT_SOL} SOL launch deposit that pays the bet's rent. {who === "wallet" ? `Your opponent pays you back half of it when they accept. ` : ""}After the bet settles, half of the bet's app fees come back to you in SOL, up to the whole deposit. If nobody takes the other side, your stake and the deposit come back.
       </p>
       {problems.length > 0 && <p className="warn small">{problems[0]}</p>}
       <button className={`cta ${side}`} disabled={problems.length > 0 || ctx.busy} onClick={() => onCreate({ asset, thrPct: thr, minutes, startsInSecs: startsIn, side, amount: raw, opponent: oppKey })}>
@@ -680,8 +693,10 @@ function JoinCard({ b, ctx, mine }: { b: Bet; ctx: Ctx; mine: Stake | undefined 
   const [amount, setAmount] = useState(String(Math.max(1, Math.round((other - same) / 1e6)) || 10));
   const amt = Number(amount), raw = Math.floor(amt * 1e6);
   const pays = raw > 0 ? payout(b, side, raw, raw) / 1e6 : 0;
+  const split = ctx.me != null && splitsDeposit(b, ctx.me, !!mine, side);
   const problems = [
     !ctx.connected && "Connect a wallet to take a side.",
+    split && ctx.sol != null && ctx.sol < DEPOSIT_SHARE_SOL + 0.005 && `You need about ${(DEPOSIT_SHARE_SOL + 0.005).toFixed(3)} SOL for your half of the rent.`,
     !(amt >= 1) && `Stake at least 1 ${USDC_LABEL}.`,
     ctx.usdc != null && amt + fee(raw) / 1e6 > ctx.usdc + 1e-9 && `Not enough ${USDC_LABEL}.`,
     b.commitEnd - ctx.now < 5 && "Staking is closing.",
@@ -703,6 +718,7 @@ function JoinCard({ b, ctx, mine }: { b: Bet; ctx: Ctx; mine: Stake | undefined 
       </div>
       <p className="cost small">
         If <b className={side === "flinch" ? "fl" : "fz"}>{sideName(side)}</b> wins you get about {fmt(pays)} {USDC_LABEL} (the pot as it stands; it changes until staking closes), plus a {fmt(fee(raw) / 1e6)} fee now.
+        {split && <> As the invited player you also pay the creator {DEPOSIT_SHARE_SOL} SOL, half the bet's rent.</>}
       </p>
       {problems.length > 0 && <p className="warn small">{problems[0]}</p>}
       <button className={`cta ${side}`} disabled={problems.length > 0 || ctx.busy} onClick={() => ctx.join(b, side, raw)}>Stake {fmt(amt || 0)} on {sideName(side)}</button>

@@ -457,3 +457,5 @@ footer .err { color: var(--flinch); }
 .verify .ok { color: var(--freeze); }
 .verify .bad { color: var(--flinch); }
 .verify p { margin: 0; font-weight: 600; }
+.samebet { margin: 0; padding: 10px 12px; border: 1.5px dashed var(--freeze); border-radius: 3px; background: var(--freeze-wash); }
+.samebet a { font-weight: 700; }
