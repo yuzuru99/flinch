@@ -37,6 +37,23 @@ const DURATION = Math.max(300, Number(process.env.DURATION_SECS || 300)); // tra
 const LOCK = Math.max(0, Number(process.env.LOCK_SECS ?? 60));
 const DEPOSIT = Number(process.env.DEPOSIT_USDC || 100);
 const MIN_SOL = Number(process.env.MIN_SOL || 0.06);
+// Demand-following rounds: there is always a live round, but its length and seed follow activity.
+// After a round with user trades the next is the shortest rung (6 min, full seed); every quiet round
+// steps one rung longer (15 min, then 30 min) with a small seed. Rent is paid per round and the pool
+// seed is what a round can lose, so both now scale with use instead of with the clock.
+const LADDER = (process.env.ROUND_LADDER || "360,900,1800").split(",").map(Number).filter((x) => x >= 300 + LOCK_SECS());
+const DEPOSIT_QUIET = Number(process.env.DEPOSIT_QUIET_USDC || 50);
+// MODE=bet: rounds are pm-AMM Bet Vaults ("winner takes the pot, the pot is the liquidity"). Players
+// stake Flinch or Freeze on the NEXT round while the current one runs; at launch the pot becomes the
+// round's liquidity at the stake-implied odds, anyone can trade or exit during the round, and after
+// settlement the winning stakers split what's left of the pot. The keeper stakes nothing: it only
+// opens vaults, launches them, and resolves from the four-exchange median.
+const MODE = process.env.MODE || "seed";
+const BET_MARKET_SECS = Number(process.env.BET_MARKET_SECS || 320); // trading window after launch (program min 300 + launch slack)
+const BET_IDLE_COMMIT = Number(process.env.BET_IDLE_COMMIT || 180);  // staking window when no round is live
+const BET_MIN = Number(process.env.BET_MIN_USDC || 2);
+const BET_VOID_GRACE = Number(process.env.BET_VOID_GRACE || 600);
+function LOCK_SECS() { return Math.max(0, Number(process.env.LOCK_SECS ?? 60)); }
 // Rest between rounds per asset (seconds). Each market costs ~0.028 SOL of rent that the program
 // never returns, so quieter assets run fewer rounds. Format: "BTC:0,SOL:600".
 const GAP = Object.fromEntries((process.env.GAPS || "BTC:0,SOL:600").split(",").map((x) => { const [a, g] = x.split(":"); return [a.trim().toUpperCase(), Number(g) || 0]; }));
@@ -281,7 +298,21 @@ async function main() {
   const kp = loadKeypair();
   const conn = new Connection(RPC, "confirmed");
   const client = PmAmmClient.fromProvider(new AnchorProvider(conn, new Wallet(kp), { commitment: "confirmed" }), PROGRAM_ID, USDC_MINT);
-  log(`flinch keeper ${CLUSTER} assets=${ASSETS.join(",")} duration=${DURATION}s lock=${LOCK}s deposit=${DEPOSIT} keeper=${kp.publicKey.toBase58()}`);
+  // remember every signature the keeper sends: any other signature on a market is a user's
+  const ownSigs = new Set();
+  const sendIxs0 = client.sendIxs.bind(client);
+  client.sendIxs = async (ixs, signers) => { const sig = await sendIxs0(ixs, signers); ownSigs.add(sig); return sig; };
+  const userCache = {};
+  /** Number of user (non-keeper) transactions on a market, cached for `maxAge` seconds. */
+  async function userTxs(x, maxAge = 30) {
+    const key = x.pda.toBase58(), c = userCache[key];
+    if (c && now() - c.at < maxAge) return c.n;
+    const sigs = (await conn.getSignaturesForAddress(x.pda, { limit: 200 })).filter((s) => !s.err);
+    const n = sigs.filter((s) => !ownSigs.has(s.signature)).length;
+    userCache[key] = { at: now(), n };
+    return n;
+  }
+  log(`flinch keeper ${CLUSTER} assets=${ASSETS.join(",")} ladder=${LADDER.join("/")}s lock=${LOCK}s deposit=${DEPOSIT}/${DEPOSIT_QUIET} keeper=${kp.publicKey.toBase58()}`);
 
   const known = new Map(); // pda -> market summary
   let fullAt = 0, cacheAt = 0;
@@ -295,11 +326,19 @@ async function main() {
   let claimed = new Set();
   let starts = {}; // pda -> venue snapshot at start_ts (taken right after the round opens)
   let ledgered = new Set(); // rounds whose ledger memo is on chain
-  try { const st = JSON.parse(fs.readFileSync(STATE, "utf8")); claimed = new Set(st.claimed || []); starts = st.starts || {}; ledgered = new Set(st.ledgered || []); } catch {}
+  let streak = {}; // asset -> quiet rounds in a row
+  let trackedFrom = 0; // rounds opened after this time have every keeper signature recorded
+  let bets = {}; // bet vault pda -> { asset, commitEnd, market, dead }
+  try {
+    const st = JSON.parse(fs.readFileSync(STATE, "utf8"));
+    claimed = new Set(st.claimed || []); starts = st.starts || {}; ledgered = new Set(st.ledgered || []);
+    bets = st.bets || {}; streak = st.streak || {}; trackedFrom = st.trackedFrom || 0; for (const sg of st.ownSigs || []) ownSigs.add(sg);
+  } catch {}
   const saveState = () => {
     const keep = Object.fromEntries(Object.entries(starts).slice(-500));
-    fs.writeFileSync(STATE, JSON.stringify({ claimed: [...claimed].slice(-20000), starts: keep, ledgered: [...ledgered].slice(-20000) }));
+    fs.writeFileSync(STATE, JSON.stringify({ claimed: [...claimed].slice(-20000), starts: keep, ledgered: [...ledgered].slice(-20000), bets: Object.fromEntries(Object.entries(bets).slice(-3000)), streak, trackedFrom, ownSigs: [...ownSigs].slice(-6000) }));
   };
+  if (!trackedFrom) trackedFrom = now();
   const ledgerTries = {};
   const DISC = client.program.coder.accounts.memcmp("market");
   const AUTH = { memcmp: { offset: 8, bytes: kp.publicKey.toBase58() } };
@@ -310,8 +349,23 @@ async function main() {
   }
   // Full history every 10 min (catches anything missed); otherwise only markets ending in the
   // current ~18 h window, which keeps each poll small however long the keeper runs.
+  // bet-vault rounds: the market's authority is its vault, so they're found through the vaults we opened
+  async function scanBets() {
+    const byMarket = Object.entries(bets).filter(([, b]) => b.market).map(([v, b]) => [b.market, v]);
+    const want = byMarket.filter(([mk]) => { const k = known.get(mk); return !k || !k.resolved; });
+    for (let i = 0; i < want.length; i += 100) {
+      const chunk = want.slice(i, i + 100);
+      const infos = await conn.getMultipleAccountsInfo(chunk.map(([mk]) => new PublicKey(mk)));
+      infos.forEach((a, j) => {
+        if (!a) return;
+        const m = decodeSlice(new PublicKey(chunk[j][0]), a.data.subarray(SLICE.offset, SLICE.offset + SLICE.length));
+        if (m.meta) known.set(chunk[j][0], { ...m, bet: chunk[j][1] });
+      });
+    }
+  }
   async function mine(force) {
     if (!force && Date.now() - cacheAt < 20000) return [...known.values()];
+    await scanBets();
     if (Date.now() - fullAt > 600_000) { await scan([]); fullAt = Date.now(); }
     else { const blk = Math.floor(now() / 65536); for (const b of [blk - 1, blk, blk + 1]) await scan([endBlockFilter(b)]); }
     cacheAt = Date.now();
@@ -348,19 +402,71 @@ async function main() {
       const t = now();
       const list = await mine(false);
 
+      // 1b) bet mode: keep a staking vault open for each asset's next round, launch it when staking ends
+      if (MODE === "bet") for (const asset of ASSETS) {
+        const live = list.find((x) => x.meta.asset === asset && !x.resolved && settleTs(x) > t);
+        let launchedNow = false;
+        for (const [pda, b] of Object.entries(bets)) {
+          if (b.asset !== asset || b.market || b.dead || t < b.commitEnd) continue;
+          try {
+            const v = await client.fetchBetVault(new PublicKey(pda));
+            const yes = v.yesTotal.toNumber() / 1e6, no = v.noTotal.toNumber() / 1e6, p = yes / Math.max(1e-9, yes + no);
+            if (v.launched) { b.market = v.market.toBase58(); saveState(); continue; }
+            if (!(yes > 0 && no > 0 && p >= 0.01 && p <= 0.99 && yes + no >= BET_MIN)) {
+              b.dead = true; saveState();
+              log(`bet ${asset} ${pda} not launched: Flinch ${yes} / Freeze ${no} (stakers can refund)`);
+              continue;
+            }
+            const r = await client.send.launchBetVault(new PublicKey(pda));
+            b.market = r.marketPda; saveState();
+            launchedNow = true;
+            log(`launched ${asset} round from bets: Flinch ${yes} / Freeze ${no} (opens at ${(p * 100).toFixed(1)}%) market=${r.marketPda} tx=${r.signature}`);
+            await mine(true);
+          } catch (err) {
+            log(`launch ${pda}: ${String(err.message || err).slice(0, 200)}`);
+            if (t > b.commitEnd + 25) { b.dead = true; saveState(); }
+          }
+        }
+        const open = Object.values(bets).some((b) => b.asset === asset && !b.market && !b.dead && b.commitEnd > t);
+        // just launched: open the next vault on the next loop, when the new round is in the list
+        if (open || launchedNow || (lastCreate[asset] && t - lastCreate[asset] < 20)) continue;
+        const sol = (await conn.getBalance(kp.publicKey)) / 1e9;
+        if (sol < MIN_SOL) { log(`SOL low (${sol.toFixed(3)}), not opening ${asset} bets`); continue; }
+        lastCreate[asset] = t;
+        // staking for the next round ends when the live round settles; with nothing live, a short window
+        const chainNow = await conn.getBlockTime(await conn.getSlot("confirmed"));
+        if (!chainNow) throw new Error("no block time");
+        const commitEnd = live ? Math.max(settleTs(live) + 1, chainNow + 60) : chainNow + BET_IDLE_COMMIT;
+        const total = BET_MARKET_SECS + LOCK, minutes = total / 60;
+        const thr = await threshold(asset, minutes);
+        const name = `Flinch ${asset} ${(thr * 100).toFixed(3)}% ${Math.round(minutes)}m${LOCK ? ` L${LOCK}` : ""}`;
+        const r = await client.send.createBetVault({ name, commitDurationSecs: commitEnd - chainNow, marketDurationSecs: BET_MARKET_SECS, minTotal: BET_MIN, lpBps: 10000, voidGraceSecs: BET_VOID_GRACE });
+        bets[r.betVaultPda] = { asset, commitEnd, market: null, dead: false };
+        saveState();
+        log(`bets open ${name} vault=${r.betVaultPda} staking until ${new Date(commitEnd * 1000).toISOString().slice(11, 19)} tx=${r.signature}`);
+      }
+
       // 1) open a new market per asset when none is live
-      for (const asset of ASSETS) {
+      if (MODE !== "bet") for (const asset of ASSETS) {
         const live = list.find((x) => x.meta.asset === asset && !x.resolved && settleTs(x) > t);
         if (live || (lastCreate[asset] && t - lastCreate[asset] < 30)) continue;
         const prevEnd = list.reduce((mx, x) => (x.meta.asset === asset ? Math.max(mx, settleTs(x)) : mx), 0);
         if (t < prevEnd + (GAP[asset] || 0)) continue;
         const sol = (await conn.getBalance(kp.publicKey)) / 1e9;
         if (sol < MIN_SOL) { log(`SOL low (${sol.toFixed(3)}), not opening ${asset}`); continue; }
+        // was the previous round used? (unknown counts as used: fall back to the short, full round)
+        const prev = list.filter((x) => x.meta.asset === asset).sort((a, b) => b.startTs - a.startTs)[0];
+        let used = true;
+        if (prev && prev.startTs > trackedFrom) { try { used = (await userTxs(prev, 0)) > 0; } catch { used = true; } }
+        streak[asset] = used ? 0 : (streak[asset] || 0) + 1;
+        const total = LADDER.length ? LADDER[Math.min(streak[asset], LADDER.length - 1)] : DURATION + LOCK;
+        const deposit = used ? DEPOSIT : Math.min(DEPOSIT, DEPOSIT_QUIET);
         const usdcBal = await usdcOf(conn, kp.publicKey);
         if (usdcBal < DEPOSIT * 4) await topUp(kp.publicKey, usdcBal);
-        if (usdcBal < DEPOSIT * 1.05) continue;
+        if (usdcBal < deposit * 1.05) continue;
         lastCreate[asset] = t;
-        const minutes = (DURATION + LOCK) / 60; // the move is measured over trading + lock
+        const tradeSecs = total - LOCK;
+        const minutes = total / 60; // the move is measured over trading + lock
         const thr = await threshold(asset, minutes);
         const name = `Flinch ${asset} ${(thr * 100).toFixed(3)}% ${Math.round(minutes)}m${LOCK ? ` L${LOCK}` : ""}`;
         // end_ts from the cluster clock (+5 s slack: the program rejects anything under 300 s)
@@ -370,11 +476,12 @@ async function main() {
         const market = client.marketPda(marketId);
         const ixs = [
           ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
-          await client.ix.initializeMarket({ authority: kp.publicKey, marketId, endTs: chainNow + DURATION + 5, name, initialPriceBps: 5000, collateralMint: USDC_MINT }),
-          await client.ix.depositLiquidity({ signer: kp.publicKey, market, amount: Math.round(DEPOSIT * 1e6), collateralMint: USDC_MINT }),
+          await client.ix.initializeMarket({ authority: kp.publicKey, marketId, endTs: chainNow + tradeSecs + 5, name, initialPriceBps: 5000, collateralMint: USDC_MINT }),
+          await client.ix.depositLiquidity({ signer: kp.publicKey, market, amount: Math.round(deposit * 1e6), collateralMint: USDC_MINT }),
         ];
         const sig = await client.sendIxs(ixs);
-        log(`opened ${name} market=${market.toBase58()} id=${marketId} tx=${sig}`);
+        saveState();
+        log(`opened ${name} market=${market.toBase58()} seed=${deposit} ${used ? "after a used round" : `quiet x${streak[asset]}`} id=${marketId} tx=${sig}`);
         await mine(true);
       }
 
@@ -393,6 +500,7 @@ async function main() {
         const px = {};
         for (const x of list) {
           const key = x.pda.toBase58();
+          if (x.bet) continue; // the pot is the stakers' money: the keeper doesn't trade against it
           if (x.resolved || t >= x.endTs - 8 || t < x.startTs + 3) continue;
           if (pkAt[key] && t - pkAt[key] < 10) continue;
           const s0 = starts[key] && starts[key].binance && starts[key].binance.price;
@@ -430,6 +538,8 @@ async function main() {
             }
             // 2) otherwise buy with USDC (2% fee, half of it back to the keeper as creator), only when far off
             if (Math.abs(fair - st.price) < PRICE_GAP_USDC) continue;
+            // nobody has traded this round: the quote can wait for the fee-free path, don't pay the fee
+            if ((await userTxs(x).catch(() => 1)) === 0) continue;
             const left = Math.round(PRICE_BUDGET * 1e6) - (pkSpent[key] || 0);
             const amount = Math.min(tr.amount, left, Math.round(PRICE_STEP * 1e6));
             if (amount < 500_000) continue;
@@ -461,9 +571,17 @@ async function main() {
           const flinch = Math.abs(move) >= x.meta.thrPct / 100;
           const parts = legs.map((l) => `${l.v}=${l.a.price}@${l.a.sec}>${l.b.price}@${l.b.sec}`).join(";");
           const memo = `flinch:v3|${key}|${x.meta.asset}|thr=${x.meta.thrPct}%|median_move=${(move * 100).toFixed(4)}%|${flinch ? "FLINCH" : "FREEZE"}|${parts}`;
-          const ix = await client.ix.resolveMarket({ signer: kp.publicKey, market: x.pda, side: flinch ? "yes" : "no" });
           const memoIx = new TransactionInstruction({ programId: MEMO_PROGRAM, keys: [], data: Buffer.from(memo, "utf8") });
-          const sig = await client.sendIxs([ix, memoIx]);
+          let sig;
+          if (x.bet) {
+            // bet round: resolve through the vault (it is the market's authority), memo in the same tx;
+            // settle_bet_vault (freezes the winners' payout pool) follows in the recycle step
+            const ix = await client.ix.resolveBetVault({ resolver: kp.publicKey, betVault: new PublicKey(x.bet), market: x.pda, side: flinch ? "yes" : "no" });
+            sig = await client.sendIxs([ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }), ix, memoIx]);
+          } else {
+            const ix = await client.ix.resolveMarket({ signer: kp.publicKey, market: x.pda, side: flinch ? "yes" : "no" });
+            sig = await client.sendIxs([ix, memoIx]);
+          }
           settled.add(key);
           known.set(key, { ...x, resolved: true, winner: flinch ? 1 : 2 });
           delete starts[key];
@@ -486,6 +604,13 @@ async function main() {
           try { await fn(); } catch (err) { if (!String(err.message || err).includes(done)) throw err; }
         };
         try {
+          if (x.bet) {
+            // the keeper holds nothing in a bet round; settling lets the winning stakers claim
+            await step(() => client.send.settleBetVault(new PublicKey(x.bet)), "AlreadySettled");
+            claimed.add(key); saveState();
+            log(`settled bets for ${key}`);
+            continue;
+          }
           await step(() => client.send.claimLpResiduals(x.pda), "NoResidualsToClaim");
           await step(() => client.send.claimWinnings(x.pda), "InsufficientBalance");
           claimed.add(key);

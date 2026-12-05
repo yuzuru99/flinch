@@ -212,7 +212,7 @@ button:disabled { cursor: not-allowed; opacity: 0.5; }
 .claim { background: var(--ink); color: var(--paper); border: 0; border-radius: 2px; padding: 6px 14px; font: 800 17px var(--disp); }
 
 .rules { margin-top: 40px; }
-.rules .cols { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 28px; }
+.rules .cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px 28px; }
 .rules p { margin: 6px 0 0; font-size: 15px; color: var(--muted); max-width: 64ch; }
 .rules p .fl, .rules p .fz { font-weight: 700; }
 
@@ -322,3 +322,28 @@ footer .err { color: var(--flinch); }
 .settings .seg button[aria-checked="true"] { background: var(--ink); color: var(--paper); }
 @media (max-width: 640px) { .settings .gear .lbl { display: none; } .settings .gear { padding: 0 9px; } }
 @media (prefers-reduced-motion: reduce) { .settings .switch > span:first-child { transition: none; } }
+
+/* next round: stakes (bet vault) */
+.nextround { margin-top: 22px; background: var(--paper); border: 1.5px solid var(--ink); border-radius: 3px; padding: 14px 16px 12px; display: grid; gap: 10px; }
+.nextround h2 { margin: 0; }
+.nextround .nhead { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.nextround .when { font: 800 22px var(--disp); font-variant-numeric: tabular-nums; }
+.nextround p { margin: 0; max-width: 78ch; }
+.potbar { display: flex; height: 14px; border: 1.5px solid var(--ink); border-radius: 2px; overflow: hidden; }
+.potbar span { min-width: 2px; transition: flex-grow .3s; }
+.potbar .fl { background: var(--flinch); }
+.potbar .fz { background: var(--freeze); }
+.potnums { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; font: 700 17px var(--disp); font-variant-numeric: tabular-nums; }
+.potnums .fl { color: var(--flinch); }
+.potnums .fz { color: var(--freeze); }
+.stakeform { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr); gap: 10px; align-items: end; }
+.stakeform .amt input { font-size: 34px; }
+.stake { border: 0; border-radius: 3px; padding: 10px 8px; color: #fff; font: 800 19px/1.1 var(--disp); display: grid; gap: 3px; }
+.stake small { font: 500 12.5px var(--sans); opacity: .9; }
+.stake.flinch { background: var(--flinch); }
+.stake.freeze { background: var(--freeze); }
+.stake:disabled { opacity: .45; }
+@media (max-width: 760px) {
+  .stakeform { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .stakeform .amt, .stakeform .chips { grid-column: 1 / -1; }
+}

@@ -2,11 +2,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAnchorWallet, useConnection, useWallet } from "@solana/wallet-adapter-react";
 import { WalletMultiButton } from "@solana/wallet-adapter-react-ui";
 import { AnchorProvider } from "@anchor-lang/core";
-import { PmAmmClient, mapAnchorError, type SwapDirection } from "@pm-amm/sdk";
-import { ASSETS, CLUSTER, FAUCET, PROGRAM_ID, USDC_LABEL, USDC_MINT, explorerAddr, explorerTx, type Asset } from "./config";
+import { PmAmmClient, PROTOCOL_DAO, mapAnchorError, type SwapDirection } from "@pm-amm/sdk";
+import { ComputeBudgetProgram, PublicKey, type TransactionInstruction } from "@solana/web3.js";
+import { createAssociatedTokenAccountIdempotentInstruction, createTransferCheckedInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
+import { APP_FEE_BPS, ASSETS, CLUSTER, FAUCET, KEEPER, PROGRAM_ID, USDC_LABEL, USDC_MINT, explorerAddr, explorerTx, type Asset } from "./config";
 import {
   fetchHoldings,
   fetchCostBasis,
+  scanBetVaults,
+  betMarkets,
+  refreshVaults,
+  fetchStakes,
+  stakePayout,
+  type BetVaultInfo,
+  type BetStake,
   type CostBasis,
   fetchTicks,
   priceBefore,
@@ -86,6 +95,18 @@ export default function App() {
   const [usdc, setUsdc] = useState<number | null>(null);
   const [sol, setSol] = useState<number | null>(null);
   const [holdings, setHoldings] = useState<Holding[]>([]);
+  // bet vaults: staking on the next round (the pot becomes that round's liquidity)
+  const [bets, setBets] = useState<BetVaultInfo[]>([]);
+  const betsRef = useRef(bets);
+  betsRef.current = bets;
+  const [stakes, setStakes] = useState<BetStake[]>([]);
+  const mergeBets = useCallback((incoming: BetVaultInfo[]) => {
+    setBets((prev) => {
+      const map = new Map(prev.map((v) => [v.key, v]));
+      for (const v of incoming) map.set(v.key, v);
+      return [...map.values()].sort((a, b) => b.commitEnd - a.commitEnd);
+    });
+  }, []);
   const [pool, setPool] = useState<Record<string, number>>({});
   const [toast, setToast] = useState<Toast>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -110,6 +131,15 @@ export default function App() {
   }, []);
   const refreshLive = useCallback(async () => {
     const t = nowSec();
+    const openV = betsRef.current.filter((v) => !v.launched && !v.refunding && v.commitEnd > t - 90);
+    if (openV.length) {
+      try {
+        const fresh = await refreshVaults(reader, openV);
+        mergeBets(fresh);
+        const newly = fresh.filter((v) => v.market && !marketsRef.current.some((m) => m.key === v.market));
+        if (newly.length) merge(await betMarkets(reader, newly));
+      } catch (e) { console.warn("stakes refresh", e); }
+    }
     const live = marketsRef.current.filter((m) => !m.resolved && m.endTs > t - 60);
     if (!live.length) return;
     try {
@@ -121,18 +151,21 @@ export default function App() {
         if (amt != null) next[live[i].key] = amt;
       });
       setPool((p) => ({ ...p, ...next }));
-    } catch { /* next round */ }
-  }, [reader, connection, merge]);
+    } catch (e) { console.warn("live refresh", e); }
+  }, [reader, connection, merge, mergeBets]);
   const loadAll = useCallback(async () => {
     try {
       merge(await scanMarkets(reader, scannedAll.current));
+      const vs = await scanBetVaults(reader, true);
+      mergeBets(vs);
+      merge(await betMarkets(reader, vs.filter((v) => v.market && v.commitEnd > nowSec() - 86400)));
       scannedAll.current = true;
       setLoadErr(null);
       setTimeout(refreshLive, 50);
     } catch (e) {
       setLoadErr(String((e as Error).message || e));
     }
-  }, [reader, merge, refreshLive]);
+  }, [reader, merge, mergeBets, refreshLive]);
   useEffect(() => {
     loadAll();
     const id = setInterval(() => { if (!document.hidden) loadAll(); }, 20000);
@@ -151,14 +184,26 @@ export default function App() {
     return out;
   }, [markets, now]);
   const cur = live[asset];
-  // between rounds: look for the next one every 4 s instead of waiting for the 20 s refresh
+  // between rounds: look for the next one more often than the 20 s refresh
   const waiting = !cur;
   useEffect(() => {
     if (!waiting) return;
-    const id = setInterval(() => { if (!document.hidden) loadAll(); }, 4000);
+    // a full scan is several heavy RPC calls: every 15 s is enough, open stakes are re-read every 5 s
+    const id = setInterval(() => { if (!document.hidden) loadAll(); }, 15000);
     return () => clearInterval(id);
   }, [waiting, loadAll]);
   const ofAsset = useMemo(() => markets.filter((m) => m.asset === asset), [markets, asset]);
+  const nextBet = useMemo(
+    () => bets.filter((v) => v.asset === asset && !v.launched && !v.refunding && v.commitEnd > now).sort((a, b) => a.commitEnd - b.commitEnd)[0],
+    [bets, asset, now],
+  );
+  const myNext = nextBet ? stakes.find((st) => st.vault.key === nextBet.key) : undefined;
+  // with no live round, the next one starts when staking closes, and only if both sides have stakes
+  const nextWait = nextBet
+    ? nextBet.yes > 0 && nextBet.no > 0
+      ? `Next round starts in ${clock(nextBet.commitEnd - now)}.`
+      : `Next round starts in ${clock(nextBet.commitEnd - now)} if both sides have a stake.`
+    : `The next ${asset} round opens in a moment.`;
   const closed = useMemo(() => ofAsset.filter((m) => m.endTs <= now).sort((x, y) => y.endTs - x.endTs), [ofAsset, now]);
   const settled = closed.filter((m) => m.winner);
   const roundNo = cur ? ofAsset.filter((m) => m.startTs <= cur.startTs).length : null;
@@ -188,11 +233,12 @@ export default function App() {
 
   // wallet balances and positions
   const loadWallet = useCallback(async () => {
-    if (!wallet.publicKey) { setUsdc(null); setSol(null); setHoldings([]); return; }
+    if (!wallet.publicKey) { setUsdc(null); setSol(null); setHoldings([]); setStakes([]); return; }
     try {
       setUsdc(await usdcBalance(connection, wallet.publicKey));
       setSol((await connection.getBalance(wallet.publicKey)) / 1e9);
       setHoldings(await fetchHoldings(connection, reader, wallet.publicKey, marketsRef.current));
+      setStakes(await fetchStakes(reader, wallet.publicKey, betsRef.current.filter((v) => v.commitEnd > nowSec() - 86400 * 2)));
     } catch { /* retry next round */ }
   }, [wallet.publicKey, connection, reader]);
   useEffect(() => {
@@ -278,9 +324,45 @@ export default function App() {
     const m = await reader.fetchMarket(market.pda);
     if (!m) return;
     const dir: SwapDirection = mode === "buy" ? (side === "flinch" ? "usdcToYes" : "usdcToNo") : side === "flinch" ? "yesToUsdc" : "noToUsdc";
-    const q = quoteSwap(m, dir, amountRaw);
     const label = mode === "buy" ? `Buy ${sideName(side)} for ${fmtUsd(amountRaw / 1e6)} ${USDC_LABEL}` : `Sell ${fmtUsd(amountRaw / 1e6)} ${sideName(side)}`;
-    await act(label, () => signer.send.swap(market.pda, dir, amountRaw, minOutput(q, 150)));
+    if (mode === "sell") {
+      const q = quoteSwap(m, dir, amountRaw);
+      await act(label, () => signer.send.swap(market.pda, dir, amountRaw, minOutput(q, 150)));
+      return;
+    }
+    // buys: Flinch's 1% app fee in the same transaction, the rest goes to the pool
+    const fee = Math.floor((amountRaw * APP_FEE_BPS) / 10_000), net = amountRaw - fee;
+    const q = quoteSwap(m, dir, net);
+    const me = signer.walletPubkey();
+    const ata = (mint: PublicKey, owner: PublicKey) => getAssociatedTokenAddressSync(mint, owner, true);
+    const pre = [reader.yesMint(market.pda), reader.noMint(market.pda)].map((mint) => createAssociatedTokenAccountIdempotentInstruction(me, ata(mint, me), me, mint));
+    for (const owner of [PROTOCOL_DAO, m.authority, KEEPER]) pre.push(createAssociatedTokenAccountIdempotentInstruction(me, ata(USDC_MINT, owner), owner, USDC_MINT));
+    const ixs: TransactionInstruction[] = [
+      ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+      ...pre,
+      createTransferCheckedInstruction(ata(USDC_MINT, me), USDC_MINT, ata(USDC_MINT, KEEPER), me, fee, 6),
+      await signer.ix.swap({ signer: me, market: market.pda, direction: dir, amountIn: net, minOutput: minOutput(q, 150), creatorAuthority: m.authority, collateralMint: USDC_MINT }),
+    ];
+    await act(label, () => signer.sendIxs(ixs));
+  }
+
+  /** Stake on the next round: winners split the pot. Flinch's 1% fee goes out in the same transaction. */
+  async function stake(side: Side, amountRaw: number, v: BetVaultInfo) {
+    if (!signer) return;
+    const fee = Math.floor((amountRaw * APP_FEE_BPS) / 10_000), net = amountRaw - fee;
+    const me = signer.walletPubkey();
+    const ata = (owner: PublicKey) => getAssociatedTokenAddressSync(USDC_MINT, owner, true);
+    const ixs: TransactionInstruction[] = [
+      ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }),
+      createAssociatedTokenAccountIdempotentInstruction(me, ata(KEEPER), KEEPER, USDC_MINT),
+      createTransferCheckedInstruction(ata(me), USDC_MINT, ata(KEEPER), me, fee, 6),
+      await signer.ix.betCommit({ signer: me, betVault: v.pda, side: side === "flinch" ? "yes" : "no", amount: net }),
+    ];
+    await act(`Stake ${fmtUsd(amountRaw / 1e6)} on ${sideName(side)}`, () => signer.sendIxs(ixs));
+  }
+  async function claimStake(st: BetStake, label: string) {
+    if (!signer) return;
+    await act(label, () => (label.startsWith("Refund") && !st.vault.launched ? signer.send.refundBet(st.vault.pda) : signer.send.claimBet(st.vault.pda)));
   }
 
   /** Sell a whole position back to the pool before entries close (usually at a loss vs. holding to the end). */
@@ -382,14 +464,14 @@ export default function App() {
               ) : justEnded && now - justEnded.endTs < 120 ? (
                 <>
                   Round {ofAsset.filter((m) => m.startTs <= justEnded.startTs).length}{" "}
-                  {justEnded.winner ? (justEnded.winner === "flinch" ? "flinched." : "froze.") : "is settling."} Next round in a few seconds.
+                  {justEnded.winner ? (justEnded.winner === "flinch" ? "flinched." : "froze.") : "is settling."} {nextWait}
                 </>
               ) : (
-                <>The next {asset} round opens in a moment.</>
+                <>{nextWait}</>
               )}
             </h1>
             <div className="counter" aria-live="off">
-              <span>{cur ? clock(cur.endTs - now) : "0:00"}</span>
+              <span>{cur ? clock(cur.endTs - now) : nextBet ? clock(nextBet.commitEnd - now) : "0:00"}</span>
               {cur && cur.lock > 0 && (
                 <small className={now >= cur.closeTs ? "shut" : ""}>
                   {now < cur.closeTs ? `entries close in ${clock(cur.closeTs - now)}` : "entries closed"}
@@ -447,6 +529,19 @@ export default function App() {
           onTrade={trade}
         />
 
+        <StakePanel
+          key={nextBet?.key ?? "none"}
+          vault={nextBet}
+          asset={asset}
+          liveEnds={cur?.endTs ?? null}
+          mine={myNext}
+          connected={!!wallet.publicKey}
+          usdc={usdc}
+          busy={!!busy}
+          now={now}
+          onStake={stake}
+        />
+
         <div className="lower">
           <section className="tapebox">
             <h2>The tape</h2>
@@ -473,10 +568,37 @@ export default function App() {
             <h2>Your slips</h2>
             {!wallet.publicKey ? (
               <p className="muted small">Connect a wallet to see your positions and claim winnings.</p>
-            ) : openH.length === 0 && wonH.length === 0 ? (
-              <p className="muted small">No open positions. Pick a side above.</p>
+            ) : openH.length === 0 && wonH.length === 0 && stakes.length === 0 ? (
+              <p className="muted small">No open positions. Stake on the next round or trade the live one above.</p>
             ) : (
               <ul className="pos">
+                {stakes.map((st) => {
+                  const v = st.vault;
+                  const what = (
+                    <b>
+                      {st.flinch > 0 && <em className="fl">{fmtUsd(st.flinch / 1e6)} on flinch</em>}
+                      {st.flinch > 0 && st.freeze > 0 && " + "}
+                      {st.freeze > 0 && <em className="fz">{fmtUsd(st.freeze / 1e6)} on freeze</em>}
+                    </b>
+                  );
+                  let act: React.ReactNode;
+                  let cls = "";
+                  if (v.voided) act = <button className="claim" disabled={!!busy} onClick={() => claimStake(st, "Refund stake")}>Refund</button>;
+                  else if (v.settled && v.winner) {
+                    const w = v.winner === "flinch" ? st.flinch : st.freeze;
+                    if (w > 0) { cls = "won"; act = <><small className="muted">won {fmtUsd(stakePayout(v, v.winner, w) / 1e6)}</small><button className="claim" disabled={!!busy} onClick={() => claimStake(st, "Claim pot share")}>Claim</button></>; }
+                    else act = <><small className="muted">lost</small><button className="exit" disabled={!!busy} onClick={() => claimStake(st, "Close stake")} title="Closes the stake account and returns its rent">Close</button></>;
+                  } else if (!v.launched && (v.refunding || now > v.commitEnd + 40)) act = <button className="claim" disabled={!!busy} onClick={() => claimStake(st, "Refund stake")}>Refund</button>;
+                  else if (!v.launched) act = <small className="muted">{v.commitEnd > now ? `starts in ${clock(v.commitEnd - now)}` : "starting…"}</small>;
+                  else act = <small className="muted">round running</small>;
+                  return (
+                    <li key={v.key} className={cls}>
+                      <span>{v.asset} round {hhmm(v.commitEnd)}</span>
+                      {what}
+                      <span className="acts">{act}</span>
+                    </li>
+                  );
+                })}
                 {wonH.map((h) => (
                   <li key={h.market.pda.toBase58()} className="won">
                     <span>{h.market.asset} {hhmm(h.market.endTs)}</span>
@@ -528,7 +650,10 @@ export default function App() {
               <span className="fl">Flinch</span> wins if {asset} ends the round at least the stated percentage above or below where it started; otherwise <span className="fz">Freeze</span> wins, and each winning share pays 1 {USDC_LABEL}. The move is the median of four exchanges (Binance, OKX, Coinbase, Kraken), each measured from its last trade before the first second to its last trade before the deadline. Three must report, so no single venue decides a round; the chart shows Binance for speed.
             </p>
             <p>
-              The line is drawn when the round opens so both sides start at 50%: 0.59 × one-minute volatility (EWMA, two hours) × √6, for the six minutes the move is measured over. On 30 days the rule had never seen, Flinch won 50.8% of rounds. During the round the keeper trades the pool toward the fair odds shown above, up to 1,000 {USDC_LABEL} per round. Settlement lands about ten seconds after the deadline, with every exchange's prices written into the transaction memo.
+              Each round is funded by the players. While one round runs, you stake on Flinch or Freeze for the next. When staking closes the pot becomes the round's liquidity on the pm-AMM (a Bet Vault), opening at the odds the stakes imply. Traders who lose during the round add to the pot, traders who win take from it, and at the end the winning stakers split what's left. If one side has no stake, the round doesn't start and every stake is refunded. Nobody seeds the pool: not us, not a faucet.
+            </p>
+            <p>
+              The line is set when staking opens: 0.59 × one-minute volatility (EWMA, two hours) × √minutes, a move that is a coin flip over the round (on 30 days the rule had never seen, Flinch won 50.8%). Settlement lands about ten seconds after the deadline, with every exchange's prices written into the transaction memo. Stakes and buys made here carry Flinch's 1% fee, which pays for each round's Solana rent.
             </p>
             <p>
               Entries close one minute before the end. The market's on-chain deadline is the entry cutoff, so the pm-AMM itself rejects every buy and sell in the last minute and nobody can pile in once the answer is nearly known. Until then you can exit any slip by selling it back to the pool at the current price, minus the 2% fee: take a smaller loss instead of riding a losing side to zero.
@@ -559,6 +684,80 @@ export default function App() {
   );
 }
 
+function StakePanel(props: {
+  vault: BetVaultInfo | undefined;
+  asset: Asset;
+  liveEnds: number | null;
+  mine: BetStake | undefined;
+  connected: boolean;
+  usdc: number | null;
+  busy: boolean;
+  now: number;
+  onStake: (side: Side, amountRaw: number, v: BetVaultInfo) => void;
+}) {
+  const { vault: v, asset, liveEnds, mine, connected, usdc, busy, now, onStake } = props;
+  const [amount, setAmount] = useState("10");
+  const amt = Number(amount);
+  if (!v) {
+    return (
+      <section className="nextround">
+        <h2>Next round</h2>
+        <p className="muted small">Opening the stakes for the next {asset} round…</p>
+      </section>
+    );
+  }
+  const yes = v.yes / 1e6, no = v.no / 1e6, pot = yes + no;
+  const left = v.commitEnd - now;
+  const closing = left < 5;
+  const net = amt * (1 - APP_FEE_BPS / 10_000);
+  const pays = (side: Side) => {
+    const sideTot = side === "flinch" ? yes : no;
+    return amt > 0 ? (pot + net) / (sideTot + net) : sideTot > 0 ? pot / sideTot : null;
+  };
+  const tooMuch = usdc != null && amt > usdc + 1e-9;
+  const can = connected && !closing && amt >= 1.02 && !tooMuch && !busy;
+  const btn = (side: Side) => (
+    <button className={`stake ${side}`} disabled={!can} onClick={() => onStake(side, Math.floor(amt * 1e6), v)}>
+      Stake on {sideName(side)}
+      <small>{pays(side) != null ? `pays ×${pays(side)!.toFixed(2)} if it ${side === "flinch" ? "flinches" : "freezes"}` : ""}</small>
+    </button>
+  );
+  return (
+    <section className="nextround">
+      <div className="nhead">
+        <h2>Next round</h2>
+        <span className="when">{closing ? "starting…" : `${liveEnds ? "starts when this one ends" : "starts"} in ${clock(left)}`}</span>
+      </div>
+      <p className="muted small">
+        Stake on the {asset} round after this one: will it move ±{v.thrPct.toFixed(3)}% within {v.minutes} minutes? The winning side splits the whole pot. The pot is also that round's liquidity, so traders who lose during the round add to it and traders who win take from it. If one side is still empty when staking closes, the round doesn't start and every stake can be refunded.
+      </p>
+      <div className="potbar" aria-label={`Pot ${fmtUsd(pot)}: ${fmtUsd(yes)} on Flinch, ${fmtUsd(no)} on Freeze`}>
+        <span className="fl" style={{ flexGrow: Math.max(yes, pot ? 0 : 1) }} />
+        <span className="fz" style={{ flexGrow: Math.max(no, pot ? 0 : 1) }} />
+      </div>
+      <p className="potnums">
+        <span className="fl">Flinch {fmtUsd(yes)}</span>
+        <span>pot {fmtUsd(pot)} {USDC_LABEL}{mine ? ` · yours ${fmtUsd((mine.flinch + mine.freeze) / 1e6)}` : ""}</span>
+        <span className="fz">Freeze {fmtUsd(no)}</span>
+      </p>
+      <div className="stakeform">
+        <div className="amt">
+          <input aria-label="Stake" inputMode="decimal" value={amount} placeholder="0" onChange={(e) => setAmount(e.target.value.replace(/[^0-9.]/g, ""))} />
+          <span>{USDC_LABEL}</span>
+        </div>
+        <div className="chips">
+          {[5, 10, 25, 50].map((x) => <button key={x} className="chip" onClick={() => setAmount(String(x))}>{x}</button>)}
+        </div>
+        {btn("flinch")}
+        {btn("freeze")}
+      </div>
+      <p className="muted small">
+        {!connected ? "Connect a wallet to stake." : tooMuch ? `Not enough ${USDC_LABEL}.` : `Includes Flinch's 1% fee. Your stake is locked until the round settles; payouts are estimates until staking closes.`}
+      </p>
+    </section>
+  );
+}
+
 function Ticket(props: {
   market: FlinchMarket | undefined;
   pFlinch: number | null;
@@ -581,7 +780,8 @@ function Ticket(props: {
   const q = (() => {
     if (!market?.acc || !(amt > 0) || closing) return null;
     const dir: SwapDirection = mode === "buy" ? (side === "flinch" ? "usdcToYes" : "usdcToNo") : side === "flinch" ? "yesToUsdc" : "noToUsdc";
-    try { return quoteSwap(market.acc, dir, Math.floor(amt * 1e6)); } catch { return null; }
+    const raw = mode === "buy" ? Math.floor(amt * 1e6 * (1 - APP_FEE_BPS / 10_000)) : Math.floor(amt * 1e6);
+    try { return quoteSwap(market.acc, dir, raw); } catch { return null; }
   })();
   const out = q ? q.out / 1e6 : null;
   const limit = mode === "buy" ? usdc : owned;
@@ -589,7 +789,7 @@ function Ticket(props: {
   const price = (s: Side) => (pFlinch == null ? "–" : `${Math.round((s === "flinch" ? pFlinch : 1 - pFlinch) * 100)}¢`);
 
   let cta = mode === "buy" ? `Buy ${sideName(side)}` : `Sell ${sideName(side)}`;
-  if (!market) cta = "Waiting for the next round";
+  if (!market) cta = "No live round: stake on the next one below";
   else if (closing) cta = market.lock > 0 ? "Entries closed" : "Round is closing";
   else if (tooMuch) cta = mode === "buy" ? `Not enough ${USDC_LABEL}` : `You hold ${fmtUsd(owned)} ${sideName(side)}`;
 
@@ -643,7 +843,7 @@ function Ticket(props: {
           {market && market.lock > 0 && closing ? (
             <>Entries closed at {hhmms(market.closeTs)}. The round is measured until {hhmms(market.endTs)}, then the next one opens.</>
           ) : mode === "buy" ? (
-            out == null ? "Each winning share pays 1." : <>Pays <b className={side === "flinch" ? "fl" : "fz"}>{fmtUsd(out)} {USDC_LABEL}</b> if it {side === "flinch" ? "flinches" : "freezes"}. {fmtUsd(out)} shares at {Math.round((amt / out) * 100)}¢, after the 2% fee and price impact.</>
+            out == null ? "Each winning share pays 1." : <>Pays <b className={side === "flinch" ? "fl" : "fz"}>{fmtUsd(out)} {USDC_LABEL}</b> if it {side === "flinch" ? "flinches" : "freezes"}. {fmtUsd(out)} shares at {Math.round((amt / out) * 100)}¢, after Flinch's 1% fee, the pool's 2% fee and price impact.</>
           ) : out == null ? (
             market && market.lock > 0 ? `Sell back to the pool any time until entries close at ${hhmms(market.closeTs)}.` : "Sell back to the pool any time before the deadline."
           ) : (

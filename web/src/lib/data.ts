@@ -1,7 +1,7 @@
 import { Connection, PublicKey } from "@solana/web3.js";
 import { getAssociatedTokenAddressSync, TOKEN_PROGRAM_ID } from "@solana/spl-token";
 import bs58 from "bs58";
-import { PmAmmClient, type MarketAccount } from "@pm-amm/sdk";
+import { PmAmmClient, decodeName, deriveBetPositionPda, type MarketAccount } from "@pm-amm/sdk";
 import { ASSETS, BINANCE, KEEPER, PROGRAM_ID, USDC_MINT, type Asset } from "../config";
 
 export interface FlinchMarket {
@@ -17,6 +17,8 @@ export interface FlinchMarket {
   closeTs: number;
   /** Seconds between the entry cutoff and the end of the round (0 for rounds made before the lock). */
   lock: number;
+  /** Bet vault this round was launched from (its pot is the round's liquidity), if any. */
+  bet?: string;
   resolved: boolean;
   winner: "flinch" | "freeze" | null;
   /** Full on-chain account; loaded only for live rounds (needed for prices and quotes). */
@@ -210,4 +212,120 @@ export async function fetchCostBasis(conn: Connection, client: PmAmmClient, owne
     else if (t.no < 0) { zc = sell(zq, zc, -t.no); zq += t.no; }
   }
   return { flinch: Math.max(0, fc), freeze: Math.max(0, zc) };
+}
+
+// ---------- bet vaults: players stake on the next round; the pot becomes that round's liquidity ----------
+export interface BetVaultInfo {
+  pda: PublicKey;
+  key: string;
+  asset: Asset;
+  thrPct: number;
+  minutes: number;
+  lock: number;
+  /** Staking closes and the round launches. */
+  commitEnd: number;
+  yes: number; // raw 6dp staked on Flinch
+  no: number;
+  minTotal: number;
+  launched: boolean;
+  market: string | null;
+  settled: boolean;
+  winner: "flinch" | "freeze" | null;
+  payoutPool: number; // raw, frozen at settlement
+  refunding: boolean;
+  voided: boolean;
+}
+type RawBetVault = {
+  name: number[]; commitEndTs: { toNumber(): number }; yesTotal: { toNumber(): number }; noTotal: { toNumber(): number };
+  minTotal: { toNumber(): number }; launched: boolean; market: PublicKey; settled: boolean; winningSide: number;
+  payoutPool: { toNumber(): number }; refunding: boolean; voided: boolean;
+};
+let BV_DISC: { offset: number; bytes: string } | null = null;
+/** BetVault layout: authority @8, commit_end_ts @176 (same windowing trick as markets: top 6 bytes @178). */
+function commitBlockFilter(block: number) {
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setBigInt64(0, BigInt(block) * 65536n, true);
+  return { memcmp: { offset: 178, bytes: bs58.encode(b.subarray(2)) } };
+}
+
+function toInfo(pda: PublicKey, v: RawBetVault): BetVaultInfo | null {
+  const meta = parse(decodeName(v.name));
+  if (!meta) return null;
+  return {
+    pda, key: pda.toBase58(), asset: meta.asset, thrPct: meta.thrPct, minutes: meta.minutes, lock: meta.lock,
+    commitEnd: v.commitEndTs.toNumber(), yes: v.yesTotal.toNumber(), no: v.noTotal.toNumber(), minTotal: v.minTotal.toNumber(),
+    launched: v.launched, market: v.launched ? v.market.toBase58() : null, settled: v.settled,
+    winner: v.settled ? winnerOf(v.winningSide) : null, payoutPool: v.payoutPool.toNumber(), refunding: v.refunding, voided: v.voided,
+  };
+}
+
+/** Re-read a few vaults (the pot while staking is open). */
+export async function refreshVaults(client: PmAmmClient, list: BetVaultInfo[]): Promise<BetVaultInfo[]> {
+  if (!list.length) return [];
+  const ns = client.program.account as unknown as { betVault: { fetchMultiple(a: PublicKey[]): Promise<(RawBetVault | null)[]> } };
+  const raw = await ns.betVault.fetchMultiple(list.map((v) => v.pda));
+  return raw.map((r, i) => (r ? toInfo(list[i].pda, r) : null)).filter((x): x is BetVaultInfo => !!x);
+}
+
+/** The keeper's bet vaults whose staking closes within roughly the last day (or all of them). */
+export async function scanBetVaults(client: PmAmmClient, recentOnly = true): Promise<BetVaultInfo[]> {
+  BV_DISC ??= client.program.coder.accounts.memcmp("betVault") as { offset: number; bytes: string };
+  const base = [{ memcmp: BV_DISC }, { memcmp: { offset: 8, bytes: KEEPER.toBase58() } }];
+  const blk = Math.floor(Date.now() / 1000 / 65536);
+  const sets = recentOnly ? [[commitBlockFilter(blk - 1)], [commitBlockFilter(blk)], [commitBlockFilter(blk + 1)]] : [[]];
+  const ns = client.program.account as unknown as { betVault: { all(f: unknown[]): Promise<{ publicKey: PublicKey; account: RawBetVault }[]> } };
+  const out: BetVaultInfo[] = [];
+  for (const extra of sets) {
+    for (const { publicKey, account: v } of await ns.betVault.all([...base, ...extra])) {
+      const info = toInfo(publicKey, v);
+      if (info) out.push(info);
+    }
+  }
+  return out;
+}
+
+/** Markets launched from bet vaults (their authority is the vault, so the keeper scan doesn't see them). */
+export async function betMarkets(client: PmAmmClient, vaults: BetVaultInfo[]): Promise<FlinchMarket[]> {
+  const launched = vaults.filter((v) => v.market);
+  if (!launched.length) return [];
+  const ns = client.program.account as unknown as { market: { fetchMultiple(a: PublicKey[]): Promise<(MarketAccount | null)[]> } };
+  const out: FlinchMarket[] = [];
+  for (let i = 0; i < launched.length; i += 100) {
+    const chunk = launched.slice(i, i + 100);
+    const accs = await ns.market.fetchMultiple(chunk.map((v) => new PublicKey(v.market!)));
+    accs.forEach((acc, j) => {
+      if (!acc) return;
+      const meta = parse(decodeName(acc.name as unknown as number[]));
+      if (!meta) return;
+      const pda = new PublicKey(chunk[j].market!);
+      out.push({
+        pda, key: pda.toBase58(), ...meta, acc, bet: chunk[j].key,
+        startTs: acc.startTs.toNumber(), closeTs: acc.endTs.toNumber(), endTs: acc.endTs.toNumber() + meta.lock,
+        resolved: acc.resolved, winner: winnerOf(acc.winningSide),
+      });
+    });
+  }
+  return out;
+}
+
+export interface BetStake { vault: BetVaultInfo; flinch: number; freeze: number } // raw 6dp
+
+/** The wallet's stakes in the given vaults (one batched call; claimed/refunded positions are closed). */
+export async function fetchStakes(client: PmAmmClient, owner: PublicKey, vaults: BetVaultInfo[]): Promise<BetStake[]> {
+  if (!vaults.length) return [];
+  const ns = client.program.account as unknown as { betPosition: { fetchMultiple(a: PublicKey[]): Promise<({ yesAmount: { toNumber(): number }; noAmount: { toNumber(): number } } | null)[]> } };
+  const out: BetStake[] = [];
+  for (let i = 0; i < vaults.length; i += 100) {
+    const chunk = vaults.slice(i, i + 100);
+    const pos = await ns.betPosition.fetchMultiple(chunk.map((v) => deriveBetPositionPda(PROGRAM_ID, v.pda, owner)));
+    pos.forEach((p, j) => { if (p && (p.yesAmount.toNumber() > 0 || p.noAmount.toNumber() > 0)) out.push({ vault: chunk[j], flinch: p.yesAmount.toNumber(), freeze: p.noAmount.toNumber() }); });
+  }
+  return out;
+}
+
+/** What a stake pays: the winners split the payout pool pro rata (before settlement, the pot as it stands). */
+export function stakePayout(v: BetVaultInfo, side: "flinch" | "freeze", stake: number, extra = 0): number {
+  const sideTotal = (side === "flinch" ? v.yes : v.no) + extra;
+  const pot = v.settled ? v.payoutPool : v.yes + v.no + extra;
+  return sideTotal > 0 ? (pot * stake) / sideTotal : 0;
 }

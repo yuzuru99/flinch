@@ -19,3 +19,6 @@ export const explorerTx = (sig: string) =>
   `https://explorer.solana.com/tx/${sig}${CLUSTER === "devnet" ? "?cluster=devnet" : ""}`;
 export const explorerAddr = (a: string) =>
   `https://explorer.solana.com/address/${a}${CLUSTER === "devnet" ? "?cluster=devnet" : ""}`;
+
+/** Flinch's own fee on stakes and buys placed through this app, paid to the keeper (covers round rent). */
+export const APP_FEE_BPS = 100;

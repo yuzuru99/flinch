@@ -18,17 +18,17 @@ Flinch makes that one thing tradable, with a single tap and no options chain to 
 
 ## How a round works
 
-1. The keeper opens a pm-AMM binary market for BTC as soon as the previous round settles (SOL every quarter hour), seeded at **50%** with its own liquidity. A round lasts six minutes: five to trade, then one locked minute.
-2. The threshold X is chosen so that Flinch and Freeze are each **~50% likely** at the open, from the last two hours of one-minute volatility:
-   `X = 0.59 · σ₁ₘ · √6`, where σ₁ₘ is an EWMA (half-life 30 min) of one-minute log returns.
+1. **Players fund every round.** While a round runs, anyone stakes Flinch or Freeze on the *next* round in a pm-AMM **Bet Vault** ("winner takes the pot, the pot is the liquidity"). The keeper stakes nothing and seeds nothing: no house money, no faucet.
+2. When staking closes the keeper launches the vault: the whole pot becomes the round's liquidity at the odds the stakes imply (5 on Flinch, 3 on Freeze opens at 62.5%). If either side is empty the round can't launch and every stake is refunded 1:1 (`refund_bet`).
+3. The threshold X is set when staking opens so the round is a coin flip on volatility alone, from the last two hours of one-minute volatility:
+   `X = 0.59 · σ₁ₘ · √minutes`, where σ₁ₘ is an EWMA (half-life 30 min) of one-minute log returns.
    The constant was fitted on 30 days of data and checked on the next 30: Flinch won **50.8%** of BTC rounds and **50.8%** of SOL rounds out of sample ([research/calibrate_threshold.py](research/calibrate_threshold.py)).
-3. Anyone trades Flinch ⇄ Freeze ⇄ USDC on the pm-AMM, and can **exit** a slip early by selling it back to the pool at the current price (minus the 2% fee): a smaller, known loss instead of riding a losing side to zero.
-   **Entries close one minute before the end.** The market's on-chain `end_ts` *is* the entry cutoff and the move is measured until `end_ts + 60 s`, so the pm-AMM itself rejects every swap in the last minute (`MarketExpired`). Nobody, bot or human, can buy into a round once its answer is nearly known, which is what drains a short-dated pool.
-   A **price keeper** in the same process trades the pool toward the fair odds implied by the move so far (`P(|m + N(0, σ√τ)| ≥ X)`, with σ taken from the round's own threshold so a fresh round reads exactly 50%), at most 60 USDC per trade and 1,000 per round. When the pool is more than 7 points off it swaps YES↔NO tokens, which is fee-free; it buys with USDC (and pays the protocol's 1% share of the fee) only when the pool is more than 15 points off and those tokens have run out. Without it a quiet pool would sit at the opening 50% while the answer is already obvious. The tokens come from the pool itself: as liquidity decays the LP receives YES/NO residuals, and `claim_lp_residuals` works mid-round. Its trades are excluded from any usage numbers we report.
-4. At the end of the round the keeper takes, on **four exchanges (Binance, OKX, Coinbase, Kraken)**, the last trade before the round's first second and before its last second, and settles on the **median of the four moves**. At least three venues must report, so no single exchange that is down, lagging or briefly off-market can decide a round, and USD vs USDT quotes cancel out. The resolve transaction carries a memo with every venue's prices and seconds:
+4. During the round anyone trades Flinch ⇄ Freeze ⇄ USDC against the pot on the pm-AMM, and can **exit** a slip early by selling it back at the current price (minus the 2% fee). Traders who lose add to the pot, traders who win take from it, and the pool's creator fee goes to the pot too (the vault is the market's authority).
+   **Entries close one minute before the end.** The market's on-chain `end_ts` *is* the entry cutoff and the move is measured until `end_ts + 60 s`, so the pm-AMM itself rejects every swap in the last minute (`MarketExpired`). Nobody, bot or human, can buy into a round once its answer is nearly known.
+5. At the end of the round the keeper takes, on **four exchanges (Binance, OKX, Coinbase, Kraken)**, the last trade before the round's first second and before its last second, and settles on the **median of the four moves**. At least three venues must report, so no single exchange that is down, lagging or briefly off-market can decide a round, and USD vs USDT quotes cancel out. The resolve transaction carries a memo with every venue's prices and seconds:
    `flinch:v2|BTC|thr=0.263%|median_move=0.6657%|FLINCH|binance=51621.28@1796393941>51969.2@1796394246;okx=51619.2@1796393941>51976.2@1796394246;coinbase=51535.98@1796393941>51874.81@1796394246;kraken=51548.6@1796393941>51886.2@1796394246`
    so anyone can re-check a result with public HTTP calls.
-5. Winners claim 1 USDC per share. The keeper recycles its LP residuals and starts the next round.
+6. The keeper resolves through the vault (`resolve_bet_vault`) and settles it (`settle_bet_vault`, which collects the pot's winning claims and freezes the payout pool). Winning stakers claim `payout_pool × stake / winning_side_total` (`claim_bet`); traders claim 1 USDC per winning share. If the keeper never resolved, anyone can void the vault after a grace period and every stake is refunded pro rata.
 
 ## Why the pm-AMM (and not an order book, LMSR or x·y=k)
 
@@ -40,13 +40,13 @@ Other properties Flinch relies on:
 
 - **Always solvent:** every winning share is redeemable for 1 USDC, enforced on-chain.
 - **Opens at a fair price:** `initialPriceBps = 5000` plus a threshold calibrated to 50% means the pool starts where the market should be.
-- **Creator fee:** half of the 2% swap fee goes to the market creator, which gives Flinch a revenue line from day one.
+- **Bet Vaults:** the pm-AMM can launch a market from a parimutuel pot (`initialize_bet_vault` → `bet_commit` → `launch_bet_vault`), so the players' stakes *are* the liquidity and the market's creator fee flows back into the pot. Flinch needs no market maker.
 
 ## What's in this repo
 
 | Path | What it is |
 |---|---|
-| [`keeper/keeper.cjs`](keeper/keeper.cjs) | Opens rounds, computes thresholds, keeps pool prices at fair odds, settles on the median move of four exchanges with a memo proof, recycles LP funds. Runs as a systemd service. |
+| [`keeper/keeper.cjs`](keeper/keeper.cjs) | `MODE=bet`: opens a Bet Vault for each asset's next round, launches it when staking closes, resolves and settles it from the median move of four exchanges with a memo proof. (The older `MODE=seed` path seeds rounds with keeper liquidity and keeps prices at fair odds.) Runs as a systemd service. |
 | [`keeper/pmmath.cjs`](keeper/pmmath.cjs) | Closed-form pm-AMM math: the USDC needed to move a pool to a target price, and the fair-odds model. |
 | [`keeper/test/`](keeper/test) | End-to-end scripts for the trader path: buy Flinch, sell part back, buy Freeze, wait for settlement, claim. |
 | [`web/`](web) | Vite + React app: live price trace with the ±X band, countdown, one-tap Flinch/Freeze, positions, sell-back, claim, last-rounds tape, devnet faucet button. Wallets via Wallet Standard (Phantom, Solflare, Backpack). |
@@ -66,9 +66,9 @@ The [Stats page](https://flinch-taupe.vercel.app/#stats) builds calibration, tra
 cd web && npm install && npm run dev
 # optional: VITE_RPC_URL=<your RPC>  VITE_KEEPER=<keeper pubkey>  VITE_CLUSTER=devnet|mainnet
 
-# keeper (needs a funded keypair at keeper/secrets/devnet-keeper.json)
+# keeper (needs a keypair with a little SOL for rent at keeper/secrets/devnet-keeper.json)
 cd keeper && npm install && node keeper.cjs
-# env: CLUSTER, RPC_URL, ASSETS=BTC,SOL, GAPS=BTC:0,SOL:600, DEPOSIT_USDC=100
+# env: CLUSTER, RPC_URL, ASSETS=BTC,SOL, MODE=bet, BET_MARKET_SECS=320, BET_IDLE_COMMIT=180, LOCK_SECS=60
 ```
 
 Devnet uses the pm-AMM's mock USDC; the app's "Get test mUSDC" button calls the pm-AMM faucet.
@@ -86,8 +86,9 @@ Everything in this repository (keeper, web app, calibration) was written for the
 ## Honest limits
 
 - **Settlement is keeper-run.** The pm-AMM resolves by market authority; Flinch makes that authority a public, deterministic rule (median of four exchanges) with an on-chain memo of its inputs. A signed oracle (Pyth Pro, Switchboard) can be added as a fifth leg.
-- **Each round costs ~0.022 SOL of rent** that the program doesn't return today, which sets the cadence.
-- **Devnet first.** Mainnet rounds need a funded keeper wallet and real USDC liquidity.
+- **Each round costs ~0.032 SOL of rent** (vault + market) that the program doesn't return. Flinch's 1% app fee on stakes and buys made through the web app pays it: a round breaks even at about $150–200 of stakes and trades. Rounds only launch when both sides are staked, so quiet hours cost only the ~0.004 SOL of an empty vault.
+- **The pot carries the trading risk.** Traders who read the move better than the stakers win from the pot; that is the stakers' side of the bet, the same as any parimutuel pool with a live market on top.
+- **Devnet first.** On mainnet the keeper only needs SOL for rent and fees; the money in each round is the players'.
 
 ## License
 
