@@ -450,3 +450,4 @@ footer .err { color: var(--flinch); }
   .proof table { display: block; overflow-x: auto; white-space: nowrap; }
 }
 @media (max-width: 640px) { .toast { left: 16px; right: 16px; transform: none; max-width: none; justify-content: space-between; } }
+.chart .ln.fl { stroke: var(--flinch); }

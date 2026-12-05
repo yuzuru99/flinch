@@ -6,6 +6,7 @@ import { keeperMemos, type LedgerRow, type SettleRow } from "./lib/onchain";
 const fmt = (v: number, d = 2) => v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
 const sgn = (v: number, d = 2) => `${v >= 0 ? "+" : "−"}${fmt(Math.abs(v), d)}`;
 const pct = (v: number) => `${Math.round(v * 100)}%`;
+const hit = (xs: { outcome: string }[]) => (xs.length ? pct(xs.filter((x) => x.outcome === "flinch").length / xs.length) : "–");
 
 export default function Stats({ conn }: { conn: Connection }) {
   const [data, setData] = useState<{ ledgers: LedgerRow[]; settles: SettleRow[] } | null>(null);
@@ -30,7 +31,6 @@ export default function Stats({ conn }: { conn: Connection }) {
   const settled = useMemo(() => [...(data?.settles ?? [])].sort((a, b) => a.blockTime - b.blockTime), [data]);
   const bets = settled.filter((s) => s.kind === "bet");
   const byAsset = (a: string) => settled.filter((s) => s.asset === a);
-  const rate = (xs: SettleRow[]) => (xs.length ? xs.filter((s) => s.outcome === "flinch").length / xs.length : 0);
 
   const L = data?.ledgers ?? [];
   const S = data?.settles ?? [];
@@ -56,9 +56,9 @@ export default function Stats({ conn }: { conn: Connection }) {
         <dl className="kpis">
           <div><dt>bets settled</dt><dd>{data ? fmt(bets.length, 0) : "–"}</dd></div>
           <div><dt>all settlements</dt><dd>{data ? fmt(settled.length, 0) : "–"}</dd></div>
-          <div><dt>Flinch hit rate, BTC</dt><dd>{pct(rate(byAsset("BTC")))}<small> of {byAsset("BTC").length}</small></dd></div>
-          <div><dt>Flinch hit rate, SOL</dt><dd>{pct(rate(byAsset("SOL")))}<small> of {byAsset("SOL").length}</small></dd></div>
-          <div><dt>Flinch hit rate, ETH</dt><dd>{pct(rate(byAsset("ETH")))}<small> of {byAsset("ETH").length}</small></dd></div>
+          <div><dt>Flinch hit rate, BTC</dt><dd>{hit(byAsset("BTC"))}<small> of {byAsset("BTC").length}</small></dd></div>
+          <div><dt>Flinch hit rate, SOL</dt><dd>{hit(byAsset("SOL"))}<small> of {byAsset("SOL").length}</small></dd></div>
+          <div><dt>Flinch hit rate, ETH</dt><dd>{hit(byAsset("ETH"))}<small> of {byAsset("ETH").length}</small></dd></div>
         </dl>
         <p className="muted small">
           Settlements include the house-funded six-minute rounds Flinch ran before switching to player-funded bets; they use the same line rule and the same four-exchange median, so they still say whether the line is fair and whether the exchanges agree.
@@ -76,13 +76,13 @@ export default function Stats({ conn }: { conn: Connection }) {
       <section className="sheet two">
         <div>
           <h2>Do the exchanges agree?</h2>
-          <p className="muted small">Settlement uses the median move of Binance, OKX, Coinbase and Kraken. Across {S.length} settled rounds in the keeper's recent history:</p>
+          <p className="muted small">Settlement uses the median move of Binance, OKX, Coinbase and Kraken. Across the last {S.length} settlements:</p>
           <dl className="kpis small3">
             <div><dt>median spread</dt><dd>{fmt(q(0.5), 1)}<small> bp</small></dd></div>
             <div><dt>95th percentile</dt><dd>{fmt(q(0.95), 1)}<small> bp</small></dd></div>
             <div><dt>one venue alone would flip</dt><dd>{flips}<small> of {S.length}</small></dd></div>
           </dl>
-          <p className="muted small">"Flip" counts rounds where at least one exchange, on its own, would have called the other side. Those are the rounds the median protects.</p>
+          <p className="muted small">"Flip" counts settlements where at least one exchange, on its own, would have called the other side. Those are the rounds the median protects.</p>
         </div>
         <div>
           <h2>The retired house rounds</h2>
