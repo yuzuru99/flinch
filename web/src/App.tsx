@@ -18,6 +18,8 @@ import {
 } from "./lib/data";
 import { marketState, minOutput, quoteSwap } from "./lib/pm";
 import Seismo from "./Seismo";
+import Stats from "./Stats";
+import Api from "./Api";
 
 const nowSec = () => Math.floor(Date.now() / 1000);
 const fmtUsd = (v: number, d = 2) => v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -52,6 +54,13 @@ export default function App() {
     try { localStorage.setItem("flinch.asset", asset); } catch { /* private mode */ }
   }, [asset]);
 
+  const routeOf = () => (location.hash === "#stats" ? "stats" : location.hash === "#api" ? "api" : "market");
+  const [route, setRoute] = useState<"market" | "stats" | "api">(routeOf);
+  useEffect(() => {
+    const on = () => { setRoute(routeOf()); window.scrollTo(0, 0); };
+    window.addEventListener("hashchange", on);
+    return () => window.removeEventListener("hashchange", on);
+  }, []);
   const [markets, setMarkets] = useState<FlinchMarket[]>([]);
   const marketsRef = useRef(markets);
   marketsRef.current = markets;
@@ -252,6 +261,11 @@ export default function App() {
           <span className="tag">five-minute volatility markets</span>
         </a>
         <span className={`stamp ${CLUSTER}`}>{CLUSTER === "devnet" ? "devnet" : "mainnet"}</span>
+        <nav className="pages" aria-label="Pages">
+          <a href="#" className={route === "market" ? "on" : ""} aria-current={route === "market" ? "page" : undefined}>Market</a>
+          <a href="#stats" className={route === "stats" ? "on" : ""} aria-current={route === "stats" ? "page" : undefined}>Stats</a>
+          <a href="#api" className={route === "api" ? "on" : ""} aria-current={route === "api" ? "page" : undefined}>API</a>
+        </nav>
         <div className="grow" />
         {wallet.publicKey && usdc != null && (
           <span className="bal">
@@ -266,7 +280,9 @@ export default function App() {
         <WalletMultiButton />
       </header>
 
-      <main>
+      {route === "stats" && <Stats conn={connection} markets={markets} />}
+      {route === "api" && <Api />}
+      <main hidden={route !== "market"}>
         <section className="recorder" aria-label={`${asset} round`}>
           <div className="rhead">
             <nav className="channels" aria-label="Market">
@@ -405,7 +421,7 @@ export default function App() {
               <span className="fl">Flinch</span> wins if {asset} ends the round at least the stated percentage above or below where it started; otherwise <span className="fz">Freeze</span> wins, and each winning share pays 1 {USDC_LABEL}. The move is the median of four exchanges (Binance, OKX, Coinbase, Kraken), each measured from its last trade before the first second to its last trade before the deadline. Three must report, so no single venue decides a round; the chart shows Binance for speed.
             </p>
             <p>
-              The line is drawn when the round opens so both sides start at 50%: 0.59 × one-minute volatility (EWMA, two hours) × √5. On 30 days the rule had never seen, Flinch won 50.8% of rounds. During the round the keeper trades the pool toward the fair odds shown above, up to 300 {USDC_LABEL} per round. Settlement lands about ten seconds after the deadline, with every exchange's prices written into the transaction memo.
+              The line is drawn when the round opens so both sides start at 50%: 0.59 × one-minute volatility (EWMA, two hours) × √5. On 30 days the rule had never seen, Flinch won 50.8% of rounds. During the round the keeper trades the pool toward the fair odds shown above, up to 1,000 {USDC_LABEL} per round. Settlement lands about ten seconds after the deadline, with every exchange's prices written into the transaction memo.
             </p>
           </div>
         </section>

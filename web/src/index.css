@@ -172,6 +172,45 @@ button:disabled { cursor: not-allowed; opacity: 0.5; }
 .rules p { margin: 6px 0 0; font-size: 15px; color: var(--muted); max-width: 64ch; }
 .rules p .fl, .rules p .fz { font-weight: 700; }
 
+/* page switch in the header */
+.pages { display: flex; gap: 14px; margin-left: 10px; }
+.pages a { text-decoration: none; font: 800 20px/1 var(--disp); color: var(--muted); padding-bottom: 2px; border-bottom: 2px solid transparent; }
+.pages a.on { color: var(--ink); border-bottom-color: var(--flinch); }
+
+/* stats + api: plain sheets of chart paper */
+.stats { display: grid; gap: 16px; }
+.sheet { background: var(--paper); padding: 18px 24px 20px; box-shadow: 0 1px 0 var(--rule); }
+.sheet h1 { margin: 0; font: 900 clamp(40px, 6vw, 64px)/0.95 var(--disp); }
+.sheet h2 { margin: 0 0 6px; font: 800 28px/1 var(--disp); }
+.sheet .lede { margin: 8px 0 0; max-width: 70ch; color: var(--muted); }
+.sheet.two { display: grid; grid-template-columns: 1fr 1fr; gap: 32px; }
+.kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); margin: 16px 0 8px; border-top: 1.5px solid var(--ink); }
+.kpis.small3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.kpis div { padding: 8px 12px 0 0; }
+.kpis div + div { padding-left: 12px; border-left: 1px solid var(--rule); }
+.kpis dt { font-size: 13px; color: var(--muted); }
+.kpis dd { margin: 0; font: 800 34px/1.1 var(--disp); font-variant-numeric: tabular-nums; }
+.kpis dd small { font: 400 13px var(--sans); color: var(--muted); }
+.chart { margin: 10px 0 0; }
+.chart svg { display: block; width: 100%; height: 220px; background:
+  linear-gradient(var(--grid) 1px, transparent 1px) 0 0 / 12px 12px,
+  linear-gradient(90deg, var(--grid) 1px, transparent 1px) 0 0 / 12px 12px; border-top: 1.5px solid var(--ink); border-bottom: 1.5px solid var(--ink); }
+.chart .okband { fill: var(--freeze-wash); }
+.chart .mid { stroke: var(--muted); stroke-dasharray: 3 4; vector-effect: non-scaling-stroke; }
+.chart .ln { fill: none; stroke-width: 2.2; vector-effect: non-scaling-stroke; }
+.chart .ln.ink { stroke: var(--ink); }
+.chart .ln.fz { stroke: var(--freeze); }
+.chart .pos { fill: var(--freeze); }
+.chart .neg { fill: var(--flinch); }
+.chart figcaption { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 6px; font-size: 13px; }
+.chart figcaption .ink { color: var(--ink); }
+.board { width: 100%; border-collapse: collapse; margin-top: 8px; font-variant-numeric: tabular-nums; }
+.board th { text-align: left; font-weight: 400; font-size: 13px; color: var(--muted); border-bottom: 1.5px solid var(--ink); padding: 6px 10px 6px 0; }
+.board td { padding: 7px 10px 7px 0; border-bottom: 1px dashed var(--rule); font-size: 15px; }
+.code { margin: 10px 0 0; padding: 12px 14px; background: var(--key); border: 1px solid var(--rule); border-radius: 2px; overflow-x: auto; font: 13.5px/1.5 ui-monospace, "SFMono-Regular", Menlo, monospace; white-space: pre; }
+.code.out { max-height: 280px; overflow: auto; color: var(--muted); }
+code { font: 13.5px ui-monospace, Menlo, monospace; background: var(--key); padding: 0 4px; border-radius: 2px; word-break: break-all; }
+
 footer { margin-top: 48px; padding-top: 14px; border-top: 1.5px solid var(--ink); color: var(--muted); font-size: 14px; display: flex; gap: 16px; flex-wrap: wrap; justify-content: space-between; }
 footer .err { color: var(--flinch); }
 
@@ -186,11 +225,17 @@ footer .err { color: var(--flinch); }
   .readout { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .readout div:nth-child(4) { border-left: 0; padding-left: 0; }
   .lower, .rules .cols { grid-template-columns: 1fr; }
+  .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .kpis div:nth-child(4) { border-left: 0; padding-left: 0; }
+  .sheet.two { grid-template-columns: 1fr; }
+  .board { display: block; overflow-x: auto; white-space: nowrap; }
 }
 @media (max-width: 560px) {
   .recorder { padding: 14px 30px 12px; }
   .recorder::before, .recorder::after { width: 16px; background-size: 16px 20px; background-image: radial-gradient(circle at 8px 10px, var(--hole) 0 3.5px, transparent 4px); }
   .brand .tag { display: none; }
+  .pages { order: 4; width: 100%; margin: 4px 0 0; }
+  .kpis dd { font-size: 26px; }
   .qrow { grid-template-columns: 1fr; gap: 6px; }
   .counter span { font-size: 72px; }
   .key .pr { font-size: 56px; }

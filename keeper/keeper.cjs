@@ -40,9 +40,9 @@ const K = 0.59;
 // Price keeper: nudge each live pool toward the fair odds implied by the move so far, so the pool
 // never sits at a stale 50% while the answer is already clear. Spends at most PRICE_BUDGET per round.
 const PRICE_KEEPER = process.env.PRICE_KEEPER !== "0";
-const PRICE_BUDGET = Number(process.env.PRICE_BUDGET || 300);
+const PRICE_BUDGET = Number(process.env.PRICE_BUDGET || 1000);
 const PRICE_STEP = Number(process.env.PRICE_STEP || 60); // max per single trade
-const PRICE_GAP = 0.05; // act when pool and fair odds differ by more than 5 points
+const PRICE_GAP = 0.07; // act when pool and fair odds differ by more than 7 points (each trade costs the 1% protocol fee)
 const MEMO_PROGRAM = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
 const BINANCE = { BTC: "BTCUSDT", SOL: "SOLUSDT", ETH: "ETHUSDT" };
 
@@ -176,6 +176,66 @@ async function topUp(owner, bal) {
   log(`faucet top-up: ${r.status}`);
 }
 
+// ---------- round ledger ----------
+// After a round is settled and the keeper has recycled its liquidity, the keeper reads the market's
+// own transactions, nets USDC and outcome tokens per wallet, and publishes a one-line summary as a
+// memo that names the market address. The web app's Stats page reads these memos with a single
+// getSignaturesForAddress call on the keeper, so the analytics are on-chain and need no indexer.
+//   flinch:ledger:v1|<market>|BTC|end=<ts>|thr=0.562|win=F|trades=3|vol=12.34|kvol=40.00|keeper=-3.21|t=<addr8>:+4.10,...
+const LEDGER = process.env.LEDGER !== "0";
+async function buildLedgerMemo(conn, x, keeperAddr, client) {
+  const sigs = (await conn.getSignaturesForAddress(x.pda, { limit: 200 })).filter((s) => !s.err).map((s) => s.signature);
+  const txs = [];
+  for (const sig of sigs) {   // one by one: the public RPC limits getTransaction per second
+    let tx = null;
+    for (let a = 0; a < 4 && !tx; a++) {
+      try { tx = await conn.getParsedTransaction(sig, { maxSupportedTransactionVersion: 0 }); }
+      catch (e) { if (!String(e.message || e).includes("429")) throw e; await sleep(1500 * (a + 1)); }
+    }
+    if (!tx) throw new Error("rate limited");
+    txs.push(tx);
+    await sleep(300);
+  }
+  const usdc = USDC_MINT.toBase58(), yes = client.yesMint(x.pda).toBase58(), no = client.noMint(x.pda).toBase58();
+  const per = {}; // owner -> { usdc, yes, no, swapUsdc }
+  let trades = 0, vol = 0, kvol = 0;
+  for (const tx of txs) {
+    if (!tx || tx.meta.err) continue;
+    const isSwap = (tx.meta.logMessages || []).some((l) => l.includes("Instruction: Swap"));
+    const d = {};
+    const pre = tx.meta.preTokenBalances || [], post = tx.meta.postTokenBalances || [];
+    for (const i of new Set([...pre, ...post].map((b) => b.accountIndex))) {
+      const a = pre.find((b) => b.accountIndex === i), b = post.find((b) => b.accountIndex === i);
+      const bal = b || a, mint = bal.mint, owner = bal.owner;
+      if (!owner || ![usdc, yes, no].includes(mint)) continue;
+      const delta = Number((b && b.uiTokenAmount.uiAmount) || 0) - Number((a && a.uiTokenAmount.uiAmount) || 0);
+      const o = (d[owner] = d[owner] || { usdc: 0, yes: 0, no: 0 });
+      o[mint === usdc ? "usdc" : mint === yes ? "yes" : "no"] += delta;
+    }
+    const signer = tx.transaction.message.accountKeys.find((k) => k.signer).pubkey.toBase58();
+    for (const [owner, v] of Object.entries(d)) {
+      if (!PublicKey.isOnCurve(new PublicKey(owner).toBytes())) continue; // vault / PDAs
+      const o = (per[owner] = per[owner] || { usdc: 0, yes: 0, no: 0 });
+      o.usdc += v.usdc; o.yes += v.yes; o.no += v.no;
+    }
+    if (isSwap && d[signer]) {
+      const amt = Math.abs(d[signer].usdc);
+      if (signer === keeperAddr) kvol += amt; else { trades++; vol += amt; }
+    }
+  }
+  // result per wallet = USDC in/out over the round + winning shares still held (each pays 1)
+  const win = x.winner === 1 ? "yes" : "no";
+  const res = Object.entries(per).map(([o, v]) => [o, v.usdc + Math.max(0, v[win])]);
+  const keeperRes = (res.find(([o]) => o === keeperAddr) || [0, 0])[1];
+  const traders = res.filter(([o]) => o !== keeperAddr).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1])).slice(0, 8);
+  const f2 = (v) => (v >= 0 ? "+" : "") + v.toFixed(2);
+  return [
+    "flinch:ledger:v1", x.pda.toBase58(), x.meta.asset, `end=${x.endTs}`, `thr=${x.meta.thrPct}`, `win=${x.winner === 1 ? "F" : "Z"}`,
+    `trades=${trades}`, `vol=${vol.toFixed(2)}`, `kvol=${kvol.toFixed(2)}`, `keeper=${f2(keeperRes)}`,
+    `t=${traders.map(([o, v]) => `${o.slice(0, 8)}:${f2(v)}`).join(",")}`,
+  ].join("|");
+}
+
 // ---------- market discovery ----------
 // Market account layout (pm-AMM IDL): start_ts @176, end_ts @184, resolved @312, winning_side @313,
 // name[64] @315. We fetch only that 203-byte slice instead of whole accounts.
@@ -225,11 +285,13 @@ async function main() {
   const STATE = path.join(path.dirname(KEYPAIR), "..", `state-${CLUSTER}.json`);
   let claimed = new Set();
   let starts = {}; // pda -> venue snapshot at start_ts (taken right after the round opens)
-  try { const st = JSON.parse(fs.readFileSync(STATE, "utf8")); claimed = new Set(st.claimed || []); starts = st.starts || {}; } catch {}
+  let ledgered = new Set(); // rounds whose ledger memo is on chain
+  try { const st = JSON.parse(fs.readFileSync(STATE, "utf8")); claimed = new Set(st.claimed || []); starts = st.starts || {}; ledgered = new Set(st.ledgered || []); } catch {}
   const saveState = () => {
     const keep = Object.fromEntries(Object.entries(starts).slice(-500));
-    fs.writeFileSync(STATE, JSON.stringify({ claimed: [...claimed].slice(-20000), starts: keep }));
+    fs.writeFileSync(STATE, JSON.stringify({ claimed: [...claimed].slice(-20000), starts: keep, ledgered: [...ledgered].slice(-20000) }));
   };
+  const ledgerTries = {};
   const DISC = client.program.coder.accounts.memcmp("market");
   const AUTH = { memcmp: { offset: 8, bytes: kp.publicKey.toBase58() } };
 
@@ -255,6 +317,13 @@ async function main() {
       const moves = Object.keys(s0).filter((v) => s0[v].price && s1[v].price).map((v) => [v, ((s1[v].price / s0[v].price - 1) * 100).toFixed(4)]);
       console.log(a, JSON.stringify({ start: s0, end: s1, moves, median: (median(moves.map((m) => Number(m[1])))).toFixed(4), ms: Date.now() - t0 }));
     }
+    return;
+  }
+  if (process.env.LEDGER_TEST) {
+    // diagnostics: print the ledger memo for the newest few settled rounds (no transactions)
+    await scan([]);
+    const done = [...known.values()].filter((m) => m.resolved).sort((a, b) => b.endTs - a.endTs).slice(0, Number(process.env.LEDGER_TEST) || 3);
+    for (const m of done) console.log((await buildLedgerMemo(conn, m, kp.publicKey.toBase58(), client)));
     return;
   }
   if (process.env.SCAN_ONLY) {
@@ -316,7 +385,7 @@ async function main() {
         for (const x of list) {
           const key = x.pda.toBase58();
           if (x.resolved || t >= x.endTs - 8 || t < x.startTs + 3) continue;
-          if (pkAt[key] && t - pkAt[key] < 6) continue;
+          if (pkAt[key] && t - pkAt[key] < 10) continue;
           const s0 = starts[key] && starts[key].binance && starts[key].binance.price;
           if (!s0) continue;
           pkAt[key] = t;
@@ -363,7 +432,7 @@ async function main() {
           const move = median(legs.map((l) => l.move));
           const flinch = Math.abs(move) >= x.meta.thrPct / 100;
           const parts = legs.map((l) => `${l.v}=${l.a.price}@${l.a.sec}>${l.b.price}@${l.b.sec}`).join(";");
-          const memo = `flinch:v2|${x.meta.asset}|thr=${x.meta.thrPct}%|median_move=${(move * 100).toFixed(4)}%|${flinch ? "FLINCH" : "FREEZE"}|${parts}`;
+          const memo = `flinch:v3|${key}|${x.meta.asset}|thr=${x.meta.thrPct}%|median_move=${(move * 100).toFixed(4)}%|${flinch ? "FLINCH" : "FREEZE"}|${parts}`;
           const ix = await client.ix.resolveMarket({ signer: kp.publicKey, market: x.pda, side: flinch ? "yes" : "no" });
           const memoIx = new TransactionInstruction({ programId: MEMO_PROGRAM, keys: [], data: Buffer.from(memo, "utf8") });
           const sig = await client.sendIxs([ix, memoIx]);
@@ -397,6 +466,25 @@ async function main() {
           claimTries[key] = (claimTries[key] || 0) + 1;
           log(`recycle ${key} attempt ${claimTries[key]}: ${String(err.message || err).slice(0, 160)}`);
           if (claimTries[key] >= 5) log(`recycle ${key}: giving up after 5 attempts`);
+        }
+      }
+      // 5) publish one round's ledger per loop as an on-chain memo (newest first; older rounds backfill)
+      if (LEDGER) {
+        const next = list
+          .filter((x) => x.resolved && claimed.has(x.pda.toBase58()) && !ledgered.has(x.pda.toBase58()) && (ledgerTries[x.pda.toBase58()] || 0) < 3)
+          .sort((a, b) => b.endTs - a.endTs)[0];
+        if (next) {
+          const key = next.pda.toBase58();
+          try {
+            const memo = await buildLedgerMemo(conn, next, kp.publicKey.toBase58(), client);
+            const memoIx = new TransactionInstruction({ programId: MEMO_PROGRAM, keys: [], data: Buffer.from(memo, "utf8") });
+            await client.sendIxs([memoIx]);
+            ledgered.add(key);
+            saveState();
+          } catch (err) {
+            ledgerTries[key] = (ledgerTries[key] || 0) + 1;
+            log(`ledger ${key}: ${String(err.message || err).slice(0, 160)}`);
+          }
         }
       }
     } catch (err) {

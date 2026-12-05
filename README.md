@@ -23,7 +23,7 @@ Flinch makes that one thing tradable, with a single tap and no options chain to 
    `X = 0.59 · σ₁ₘ · √5`, where σ₁ₘ is an EWMA (half-life 30 min) of one-minute log returns.
    The constant was fitted on 30 days of data and checked on the next 30: Flinch won **50.8%** of BTC rounds and **50.8%** of SOL rounds out of sample ([research/calibrate_threshold.py](research/calibrate_threshold.py)).
 3. Anyone trades Flinch ⇄ Freeze ⇄ USDC on the pm-AMM until the deadline, and can exit early by selling back to the pool.
-   A **price keeper** in the same process trades the pool toward the fair odds implied by the move so far (`P(|m + N(0, σ√τ)| ≥ X)`, with σ taken from the round's own threshold so a fresh round reads exactly 50%), at most 60 USDC per trade and 300 per round. Without it a quiet pool would sit at the opening 50% while the answer is already obvious. Its trades are excluded from any usage numbers we report.
+   A **price keeper** in the same process trades the pool toward the fair odds implied by the move so far (`P(|m + N(0, σ√τ)| ≥ X)`, with σ taken from the round's own threshold so a fresh round reads exactly 50%), at most 60 USDC per trade and 1,000 per round, acting when the pool is more than 7 points off. Without it a quiet pool would sit at the opening 50% while the answer is already obvious. Its trades are excluded from any usage numbers we report.
 4. At the deadline the keeper takes, on **four exchanges (Binance, OKX, Coinbase, Kraken)**, the last trade before the round's first second and before its last second, and settles on the **median of the four moves**. At least three venues must report, so no single exchange that is down, lagging or briefly off-market can decide a round, and USD vs USDT quotes cancel out. The resolve transaction carries a memo with every venue's prices and seconds:
    `flinch:v2|BTC|thr=0.263%|median_move=0.6657%|FLINCH|binance=51621.28@1796393941>51969.2@1796394246;okx=51619.2@1796393941>51976.2@1796394246;coinbase=51535.98@1796393941>51874.81@1796394246;kraken=51548.6@1796393941>51886.2@1796394246`
    so anyone can re-check a result with public HTTP calls.
@@ -49,7 +49,14 @@ Other properties Flinch relies on:
 | [`keeper/pmmath.cjs`](keeper/pmmath.cjs) | Closed-form pm-AMM math: the USDC needed to move a pool to a target price, and the fair-odds model. |
 | [`keeper/test/`](keeper/test) | End-to-end scripts for the trader path: buy Flinch, sell part back, buy Freeze, wait for settlement, claim. |
 | [`web/`](web) | Vite + React app: live price trace with the ±X band, countdown, one-tap Flinch/Freeze, positions, sell-back, claim, last-rounds tape, devnet faucet button. Wallets via Wallet Standard (Phantom, Solflare, Backpack). |
+| [`web/api/`](web/api) | Public endpoints (Vercel functions, no key, any origin): `/api/vol` volatility feed and fair odds, `/api/rounds` settlement record. |
 | [`research/`](research) | Threshold calibration, plus the volatility research Flinch grew out of. |
+
+## Stats and on-chain books
+
+After a round settles and the keeper recycles its liquidity, the keeper reads the market's own transactions and publishes the round's books as a memo:
+`flinch:ledger:v1|<market>|BTC|end=…|thr=…|win=F|trades=…|vol=…|kvol=…|keeper=…|t=<wallet8>:<result>,…`
+The [Stats page](https://flinch-taupe.vercel.app/#stats) builds calibration, trader leaderboard, keeper results and exchange-agreement charts from those memos with a few `getSignaturesForAddress` calls. No indexer or database.
 
 ## Run it
 
