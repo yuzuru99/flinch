@@ -3,7 +3,30 @@
 // extension, dial.to, wallets) can take a side without opening the app.
 //   GET/POST /api/actions/bet?b=<bet vault>[&side=flinch|freeze&amount=<USDC>]
 import { ComputeBudgetProgram, Connection, PublicKey, SystemProgram, Transaction, TransactionInstruction } from "@solana/web3.js";
-import { TOKEN_PROGRAM_ID, createAssociatedTokenAccountIdempotentInstruction, createTransferCheckedInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
+
+// SPL token helpers, written out so the function depends on web3.js alone
+const TOKEN_PROGRAM_ID = new PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+const ATA_PROGRAM_ID = new PublicKey("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+const getAssociatedTokenAddressSync = (mint, owner) =>
+  PublicKey.findProgramAddressSync([owner.toBuffer(), TOKEN_PROGRAM_ID.toBuffer(), mint.toBuffer()], ATA_PROGRAM_ID)[0];
+const createAssociatedTokenAccountIdempotentInstruction = (payer, ata, owner, mint) => new TransactionInstruction({
+  programId: ATA_PROGRAM_ID, data: Buffer.from([1]),
+  keys: [
+    { pubkey: payer, isSigner: true, isWritable: true }, { pubkey: ata, isSigner: false, isWritable: true },
+    { pubkey: owner, isSigner: false, isWritable: false }, { pubkey: mint, isSigner: false, isWritable: false },
+    { pubkey: SystemProgram.programId, isSigner: false, isWritable: false }, { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+  ],
+});
+const createTransferCheckedInstruction = (source, mint, dest, owner, amount, decimals) => {
+  const data = Buffer.alloc(10); data[0] = 12; data.writeBigUInt64LE(BigInt(amount), 1); data[9] = decimals;
+  return new TransactionInstruction({
+    programId: TOKEN_PROGRAM_ID, data,
+    keys: [
+      { pubkey: source, isSigner: false, isWritable: true }, { pubkey: mint, isSigner: false, isWritable: false },
+      { pubkey: dest, isSigner: false, isWritable: true }, { pubkey: owner, isSigner: true, isWritable: false },
+    ],
+  });
+};
 
 const CLUSTER = process.env.CLUSTER || "devnet";
 const RPC = process.env.RPC_URL || (CLUSTER === "mainnet" ? "https://api.mainnet-beta.solana.com" : "https://api.devnet.solana.com");
@@ -56,8 +79,8 @@ function betCommitIx(vault, signer, side, amount) {
     keys: [
       { pubkey: signer, isSigner: true, isWritable: true },
       { pubkey: vault, isSigner: false, isWritable: true },
-      { pubkey: getAssociatedTokenAddressSync(USDC, vault, true), isSigner: false, isWritable: true },
-      { pubkey: getAssociatedTokenAddressSync(USDC, signer, true), isSigner: false, isWritable: true },
+      { pubkey: getAssociatedTokenAddressSync(USDC, vault), isSigner: false, isWritable: true },
+      { pubkey: getAssociatedTokenAddressSync(USDC, signer), isSigner: false, isWritable: true },
       { pubkey: positionPda(vault, signer), isSigner: false, isWritable: true },
       { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
       { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
@@ -127,7 +150,7 @@ export default async function handler(req, res) {
   if (!(amount >= 1e6) || amount > 1e12) return fail(res, 400, `Stake at least 1 ${LABEL}.`);
   if (!open) return fail(res, 400, "Staking has closed for this bet.");
   if (bet.allowlist.length && !bet.allowlist.includes(account.toBase58())) return fail(res, 403, "This 1v1 challenge is for another wallet.");
-  const ata = (o) => getAssociatedTokenAddressSync(USDC, o, true);
+  const ata = (o) => getAssociatedTokenAddressSync(USDC, o);
   try {
     const bal = await conn.getTokenAccountBalance(ata(account)).then((r) => Number(r.value.amount)).catch(() => 0);
     if (bal < amount + fee(amount)) return fail(res, 400, `Not enough ${LABEL}: you need ${usd(amount + fee(amount))}.${CLUSTER === "devnet" ? " Get test mUSDC on the Flinch app." : ""}`);
