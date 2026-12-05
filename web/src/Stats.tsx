@@ -94,7 +94,7 @@ export default function Stats({ conn, markets }: { conn: Connection; markets: Fl
         </div>
         <div>
           <h2>Keeper's books</h2>
-          <p className="muted small">The keeper seeds every pool and keeps it priced. Its result per round, newest on the right (red is a loss):</p>
+          <p className="muted small">The keeper seeds every pool and keeps it priced. Its result per round over the last {Math.min(120, L.length)} closed rounds, newest on the right (red is a loss); the line is the running total over those rounds.</p>
           <Bars rows={L.slice(0, 120).reverse()} />
         </div>
       </section>
@@ -195,7 +195,7 @@ function Bars({ rows }: { rows: LedgerRow[] }) {
         <polyline className="ln ink" points={cumPts.map(([i, c]) => `${(i * bw + bw / 2).toFixed(1)},${(H / 2 - (c / cmax) * (H / 2 - 6)).toFixed(1)}`).join(" ")} />
       </svg>
       <figcaption>
-        <span className="ink">― running total {sgn(cum)} {USDC_LABEL}</span>
+        <span className="ink">― running total, last {rows.length} rounds: {sgn(cum)} {USDC_LABEL}</span>
         <span className="muted">bars scaled to the largest round ({fmt(max)})</span>
       </figcaption>
     </figure>

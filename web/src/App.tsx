@@ -6,6 +6,8 @@ import { PmAmmClient, mapAnchorError, type SwapDirection } from "@pm-amm/sdk";
 import { ASSETS, CLUSTER, FAUCET, PROGRAM_ID, USDC_LABEL, USDC_MINT, explorerAddr, explorerTx, type Asset } from "./config";
 import {
   fetchHoldings,
+  fetchCostBasis,
+  type CostBasis,
   fetchTicks,
   priceBefore,
   readClient,
@@ -23,7 +25,10 @@ import { stamp as stampSfx } from "./lib/sfx";
 import Stats from "./Stats";
 import Api from "./Api";
 
-const nowSec = () => Math.floor(Date.now() / 1000);
+// Clock synced to the chain: the entry cutoff is enforced on Solana's clock, so a phone that runs a
+// little fast or slow would otherwise show the wrong countdown. Offset from a recent block's time.
+let clockOffset = 0;
+const nowSec = () => Math.floor(Date.now() / 1000 + clockOffset);
 const fmtUsd = (v: number, d = 2) => v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
 const fmtPx = (asset: Asset, v: number | null) =>
   v == null ? "–" : v.toLocaleString("en-US", { minimumFractionDigits: asset === "BTC" ? 1 : 3, maximumFractionDigits: asset === "BTC" ? 1 : 3 });
@@ -195,6 +200,39 @@ export default function App() {
     const id = setInterval(() => { if (!document.hidden) loadWallet(); }, 12000);
     return () => clearInterval(id);
   }, [loadWallet]);
+  // what each open slip cost, for the Exit button's profit/loss (only rounds still open for entries)
+  const [costs, setCosts] = useState<Record<string, CostBasis>>({});
+  const openKeys = holdings.filter((h) => !h.market.resolved && h.market.closeTs > nowSec()).map((h) => `${h.market.key}:${h.flinch}:${h.freeze}`).join(",");
+  useEffect(() => {
+    if (!wallet.publicKey || !openKeys) return;
+    let gone = false;
+    (async () => {
+      const next: Record<string, CostBasis> = {};
+      for (const h of holdings.filter((x) => !x.market.resolved && x.market.closeTs > nowSec())) {
+        try { const c = await fetchCostBasis(connection, reader, wallet.publicKey!, h.market); if (c) next[h.market.key] = c; } catch { /* rate limited: next change */ }
+      }
+      if (!gone) setCosts(next);
+    })();
+    return () => { gone = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openKeys, wallet.publicKey, connection, reader]);
+
+  // sync the countdown clock to the chain every few minutes
+  useEffect(() => {
+    const sync = async () => {
+      try {
+        const t0 = Date.now();
+        const bt = await connection.getBlockTime(await connection.getSlot("confirmed"));
+        if (bt == null) return;
+        const off = bt - (t0 + Date.now()) / 2000;
+        clockOffset = Math.abs(off) > 2 ? off : 0; // ignore normal sub-second jitter
+      } catch { /* keep the last offset */ }
+    };
+    sync();
+    const id = setInterval(sync, 300_000);
+    return () => clearInterval(id);
+  }, [connection]);
+
   const haveMarkets = markets.length > 0;
   useEffect(() => { if (haveMarkets) loadWallet(); }, [haveMarkets, loadWallet]);
 
@@ -461,6 +499,14 @@ export default function App() {
                       const v = exitValue(h);
                       if (v != null) return (
                         <span className="acts">
+                          {(() => {
+                            const c = costs[h.market.key];
+                            if (!c) return null;
+                            const paid = ((h.flinch > 0 ? c.flinch : 0) + (h.freeze > 0 ? c.freeze : 0)) / 1e6;
+                            if (!(paid > 0)) return null;
+                            const pl = v - paid;
+                            return <small className={`pl ${pl >= 0 ? "up" : "dn"}`} title={`Paid ${fmtUsd(paid)}`}>{pl >= 0 ? "+" : "−"}{fmtUsd(Math.abs(pl))}</small>;
+                          })()}
                           <button className="exit" disabled={!!busy} onClick={() => exit(h)} title="Sell the whole slip back to the pool now">
                             Exit for {fmtUsd(v)}
                           </button>

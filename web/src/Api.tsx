@@ -22,9 +22,9 @@ export default function Api() {
       <section className="sheet">
         <h2>Volatility feed</h2>
         <p className="muted small">
-          One-minute volatility for BTC and SOL and the move that is a 50/50 bet over 1, 5 and 15 minutes. Add <code>thr</code>, <code>move</code>, <code>left</code> and <code>dur</code> to get the fair odds the keeper prices with.
+          One-minute volatility for BTC and SOL and the move that is a 50/50 bet over 1, 5, 6 (one Flinch round) and 15 minutes. Add <code>thr</code>, <code>move</code>, <code>left</code> and <code>dur</code> to get the fair odds the keeper prices with.
         </p>
-        <pre className="code">GET {BASE}/api/vol{"\n"}GET {BASE}/api/vol?thr=0.5&amp;move=-0.3&amp;left=120&amp;dur=300</pre>
+        <pre className="code">GET {BASE}/api/vol{"\n"}GET {BASE}/api/vol?thr=0.5&amp;move=-0.3&amp;left=120&amp;dur=360</pre>
         <pre className="code out">{vol}</pre>
       </section>
 

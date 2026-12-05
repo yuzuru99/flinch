@@ -169,3 +169,45 @@ export function priceBefore(ticks: Tick[], ts: number): number | null {
   for (const x of ticks) if (x.t <= ts) best = x.p;
   return best;
 }
+
+// ---------- cost basis: what a wallet paid for the shares it still holds in one market ----------
+/** USDC (raw) paid for the Flinch and Freeze shares currently held, average-cost; cached per signature. */
+export type CostBasis = { flinch: number; freeze: number };
+const txCache = new Map<string, { usdc: number; yes: number; no: number } | null>();
+
+export async function fetchCostBasis(conn: Connection, client: PmAmmClient, owner: PublicKey, market: FlinchMarket): Promise<CostBasis | null> {
+  const yesMint = client.yesMint(market.pda), noMint = client.noMint(market.pda);
+  const atas = [getAssociatedTokenAddressSync(yesMint, owner), getAssociatedTokenAddressSync(noMint, owner)];
+  const sigs = new Map<string, number>();
+  for (const a of atas) {
+    for (const s of await conn.getSignaturesForAddress(a, { limit: 100 })) if (!s.err) sigs.set(s.signature, s.blockTime ?? 0);
+  }
+  const ordered = [...sigs.entries()].sort((a, b) => a[1] - b[1]).map(([s]) => s);
+  const missing = ordered.filter((s) => !txCache.has(s));
+  for (let i = 0; i < missing.length; i += 50) {
+    const txs = await conn.getParsedTransactions(missing.slice(i, i + 50), { maxSupportedTransactionVersion: 0 });
+    txs.forEach((tx, j) => {
+      if (!tx?.meta) { txCache.set(missing[i + j], null); return; }
+      const d = (mint: string) => {
+        const amt = (arr: typeof tx.meta.preTokenBalances) =>
+          (arr || []).filter((b) => b.owner === owner.toBase58() && b.mint === mint).reduce((x, b) => x + Number(b.uiTokenAmount.amount), 0);
+        return amt(tx.meta!.postTokenBalances) - amt(tx.meta!.preTokenBalances);
+      };
+      txCache.set(missing[i + j], { usdc: d(USDC_MINT.toBase58()), yes: d(yesMint.toBase58()), no: d(noMint.toBase58()) });
+    });
+  }
+  // replay in time order with average cost; a YES<->NO swap moves cost from one side to the other
+  let fq = 0, fc = 0, zq = 0, zc = 0;
+  const sell = (q: number, c: number, n: number) => (q > 0 ? c * (1 - Math.min(1, n / q)) : 0);
+  for (const s of ordered) {
+    const t = txCache.get(s);
+    if (!t) continue;
+    if (t.yes > 0 && t.no >= 0) { fc += Math.max(0, -t.usdc); fq += t.yes; }
+    else if (t.no > 0 && t.yes >= 0) { zc += Math.max(0, -t.usdc); zq += t.no; }
+    if (t.yes > 0 && t.no < 0) { const moved = zc - sell(zq, zc, -t.no); zc -= moved; zq += t.no; fc += moved; fq += t.yes; }
+    else if (t.no > 0 && t.yes < 0) { const moved = fc - sell(fq, fc, -t.yes); fc -= moved; fq += t.yes; zc += moved; zq += t.no; }
+    else if (t.yes < 0) { fc = sell(fq, fc, -t.yes); fq += t.yes; }
+    else if (t.no < 0) { zc = sell(zq, zc, -t.no); zq += t.no; }
+  }
+  return { flinch: Math.max(0, fc), freeze: Math.max(0, zc) };
+}

@@ -46,6 +46,18 @@ const URL = process.env.URL || "http://localhost:4173/";
   const pos = await p.$$eval(".pos li", (els) => els.map((e) => e.innerText.replace(/\n/g, " | ")));
   console.log("positions:", pos);
   await p.screenshot({ path: "/tmp/ui-trade.png", fullPage: true });
+  if (process.argv[2] === "exit") {
+    // the slip shows profit/loss next to "Exit for $X"; exiting sells the whole slip back to the pool
+    await p.waitForSelector(".pos li .pl", { timeout: 40000 }).catch(() => {});
+    console.log("slip before exit:", (await p.$$eval(".pos li", (els) => els.map((e) => e.innerText.replace(/\n/g, " | ")))));
+    await p.screenshot({ path: "/tmp/ui-exit-before.png" , clip: await p.locator(".slips").boundingBox() });
+    const before = await p.textContent(".bal");
+    await p.click(".pos li button.exit");
+    await p.waitForSelector(".toast.ok, .toast.err", { timeout: 60000 });
+    console.log("toast:", await p.textContent(".toast"));
+    await p.waitForTimeout(16000);
+    console.log("balance", before, "->", await p.textContent(".bal"), "open slips left:", (await p.$$(".pos li button.exit")).length);
+  }
   console.log("errors:", errs.slice(0, 5));
   await b.close();
 })().catch((e) => { console.error("FAIL", e.message); process.exit(1); });
