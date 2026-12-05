@@ -30,7 +30,7 @@ const READ_ONLY = process.env.READ_ONLY === "1"; // scan and evaluate, never sen
 const DEPOSIT_LAMPORTS = Math.round(Number(process.env.DEPOSIT_SOL || 0.03) * LAMPORTS_PER_SOL);
 const MIN_MINUTES = 5, MAX_MINUTES = 1440;
 const MIN_GRACE = 600;          // void_grace_secs the vault must allow, so a resolver hiccup never strands a bet
-const LAUNCH_SLACK = 25;        // launch within this many seconds of staking close, or leave it to the creator
+const LAUNCH_SLACK = 25;        // a market must leave at least this many seconds after staking closes to launch in
 const MEMO_PROGRAM = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
 const NAME_RE = /^Flinch (BTC|ETH|SOL) ([0-9]+(?:\.[0-9]+)?)% ([0-9]+)m$/;
 
@@ -165,12 +165,14 @@ async function main() {
           if (r.deposit === undefined) { r.deposit = await depositOf(pda, v.authority); save(); }
 
           if (!v.launched) {
-            if (t < v.commitEndTs.toNumber()) continue; // staking still open
+            if (t < v.commitEndTs.toNumber() + 2) continue; // staking still open (2 s for cluster clock drift)
             const fresh = await client.fetchBetVault(pda);
             if (fresh.launched) { Object.assign(v, fresh); continue; } // the creator launched it themselves
             const yes = fresh.yesTotal.toNumber(), no = fresh.noTotal.toNumber();
             const why = bet.invalid ? `invalid ${bet.invalid}` : !r.deposit ? "no deposit" : !(yes > 0 && no > 0) ? "one side empty" : yes + no < fresh.minTotal.toNumber() ? "below minimum" : null;
-            if (why || t > fresh.commitEndTs.toNumber() + LAUNCH_SLACK) {
+            // the program launches only while 300 s of market are left; until then keep trying
+            // (and keep watching: the creator may launch it), after that it can never start
+            if (why || t > fresh.marketEndTs.toNumber() - 303) {
               const reason = why || "launch window passed";
               log(`not launching ${key}: ${reason} (stakes can be refunded)`);
               await refundDeposit(key, v, reason);

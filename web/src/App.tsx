@@ -7,7 +7,7 @@ import { PublicKey } from "@solana/web3.js";
 import { ASSETS, CLUSTER, FAUCET, LAUNCH_DEPOSIT_SOL, PROGRAM_ID, RESOLVER, USDC_LABEL, USDC_MINT, explorerAddr, explorerTx, type Asset } from "./config";
 import { fetchTicks, priceBefore, readClient, usdcBalance, type Tick } from "./lib/data";
 import {
-  createIxs, fee, fetchBets, fetchProof, fetchStakes, joinIxs, marketTimes, payout, phaseOf, scanBets,
+  CREATOR_LAUNCH_AFTER, createIxs, fee, fetchBets, fetchProof, fetchStakes, joinIxs, marketTimes, payout, phaseOf, scanBets,
   type Bet, type MarketTimes, type Phase, type Proof, type Side, type Stake,
 } from "./lib/bets";
 import IceChart from "./IceChart";
@@ -156,6 +156,7 @@ export default function App() {
     try {
       const sig = await fn();
       setToast({ kind: "ok", text: `${label}: done`, sig });
+      setTimeout(() => setToast((t) => (t && t.sig === sig ? null : t)), 9000);
       after?.();
       setTimeout(() => { loadAll(); loadWallet(); }, 1500);
     } catch (e) {
@@ -377,12 +378,10 @@ function StakeAction({ s, ctx, compact }: { s: Stake; ctx: Ctx; compact?: boolea
       : <button className="ghost" disabled={busy} onClick={stop(() => ctx.claim(b, "Close lost stake"))} title="Closes the stake account and returns its rent">{compact ? "lost · close" : "Lost. Close the stake to get its rent back"}</button>;
   }
   if (ph === "void") return <button className="claim" disabled={busy} onClick={stop(() => ctx.claim(b, "Refund stake"))}>Refund</button>;
-  if (ph === "refund") {
-    // the creator can still start it if Flinch missed it and both sides are in
-    const canLaunch = b.creator === me && b.yes > 0 && b.no > 0 && now < b.marketEnd - 300;
-    return canLaunch
-      ? <button className="claim" disabled={busy} onClick={stop(() => ctx.launch(b))}>Start it now</button>
-      : <button className="claim" disabled={busy} onClick={stop(() => ctx.refund(b))}>Refund</button>;
+  if (ph === "refund") return <button className="claim" disabled={busy} onClick={stop(() => ctx.refund(b))}>Refund</button>;
+  // Flinch launches within seconds; if it hasn't, the creator can start the bet themselves
+  if (ph === "starting" && b.creator === me && now > b.commitEnd + CREATOR_LAUNCH_AFTER) {
+    return <button className="claim" disabled={busy} onClick={stop(() => ctx.launch(b))}>Start it now</button>;
   }
   if (b.launched && !b.settled && t && now > t.end + b.voidGrace) {
     return <button className="claim" disabled={busy} onClick={stop(() => ctx.voidIt(b))}>Cancel and refund</button>;
@@ -488,6 +487,8 @@ function CreateCard({ ctx, onCreate }: { ctx: Ctx; onCreate: (p: { asset: Asset;
   );
 }
 
+const VENUE_NAME: Record<string, string> = { binance: "Binance", okx: "OKX", coinbase: "Coinbase", kraken: "Kraken" };
+
 // ================================================================== bet page
 function BetPage({ bet: b, betKey, ctx }: { bet: Bet | undefined; betKey: string; ctx: Ctx }) {
   const { now, mt, me } = ctx;
@@ -538,7 +539,7 @@ function BetPage({ bet: b, betKey, ctx }: { bet: Bet | undefined; betKey: string
   const allowed = !b.allowlist.length || (me != null && b.allowlist.includes(me));
   const status =
     ph === "staking" ? `Staking closes and the window starts in ${clock(b.commitEnd - now)} (${when(b.commitEnd)}).` :
-    ph === "starting" ? "Starting: Flinch is launching the bet." :
+    ph === "starting" ? (now > b.commitEnd + CREATOR_LAUNCH_AFTER ? `Flinch hasn't started it yet. The creator can start it for ${clock(b.marketEnd - 300 - now)} more; after that every stake can be refunded.` : "Starting: Flinch is launching the bet.") :
     ph === "live" && endTs ? `Window runs until ${hhmm(endTs)}. ${clock(endTs - now)} left.` :
     ph === "settling" ? "Window over. Flinch is reading the four exchanges." :
     ph === "settled" ? `${b.winner === "flinch" ? "Flinched" : "Froze"}. Winners split ${usd(b.payoutPool)} ${USDC_LABEL}.` :
@@ -553,10 +554,12 @@ function BetPage({ bet: b, betKey, ctx }: { bet: Bet | undefined; betKey: string
       <section className="recorder" aria-label="Bet">
         <div className="qrow">
           <h1>{question(b)}</h1>
-          <div className="counter" aria-live="off">
-            <span>{ph === "staking" ? clock(b.commitEnd - now) : ph === "live" && endTs ? clock(endTs - now) : "0:00"}</span>
-            <small>{ph === "staking" ? "until start" : ph === "live" ? "left" : ""}</small>
-          </div>
+          {(ph === "staking" || ph === "live") && (
+            <div className="counter" aria-live="off">
+              <span>{ph === "staking" ? clock(b.commitEnd - now) : endTs ? clock(endTs - now) : ""}</span>
+              <small>{ph === "staking" ? "until start" : "left"}</small>
+            </div>
+          )}
         </div>
         <p className="status">{status}</p>
         {startTs != null && b.market && (
@@ -587,7 +590,7 @@ function BetPage({ bet: b, betKey, ctx }: { bet: Bet | undefined; betKey: string
         <p className="muted">This is a 1v1 challenge for {b.allowlist.filter((k) => k !== b.creator).map(shortKey).join(", ")}.</p>
       ))}
 
-      {ph === "staking" && (
+      {ph === "staking" && !(b.allowlist.length && b.yes > 0 && b.no > 0) && (
         <section className="share">
           <h2>Share</h2>
           <div className="row">
@@ -610,7 +613,7 @@ function BetPage({ bet: b, betKey, ctx }: { bet: Bet | undefined; betKey: string
             <tbody>
               {proof.legs.map((l) => (
                 <tr key={l.venue}>
-                  <td>{l.venue[0].toUpperCase() + l.venue.slice(1)}</td>
+                  <td>{VENUE_NAME[l.venue] ?? l.venue}</td>
                   <td>{l.p0} <small className="muted">@{new Date(l.s0 * 1000).toISOString().slice(11, 19)}</small></td>
                   <td>{l.p1} <small className="muted">@{new Date(l.s1 * 1000).toISOString().slice(11, 19)}</small></td>
                   <td>{((l.p1 / l.p0 - 1) * 100).toFixed(4)}%</td>

@@ -131,13 +131,19 @@ export function phaseOf(b: Bet, now: number, mt?: MarketTimes): Phase {
   if (!b.launched) {
     if (b.refunding) return "refund";
     if (now < b.commitEnd) return "staking";
-    // Flinch launches within seconds; past that, or with one side empty, stakes are refundable
-    if (b.yes === 0 || b.no === 0 || now > b.commitEnd + 60) return "refund";
+    // one side empty, or too late for the program to launch it (it needs 300 s of market left):
+    // it can never start, so stakes are refundable
+    if (b.yes === 0 || b.no === 0 || b.yes + b.no < b.minTotal || now > b.marketEnd - 300) return "refund";
     return "starting";
   }
   if (mt && now < mt.start + b.minutes * 60) return "live";
   return "settling";
 }
+
+/** Seconds after staking closes during which a bet can still be launched: Flinch launches within
+ * seconds; if it hasn't after CREATOR_LAUNCH_AFTER, the creator can start it from the bet page. */
+export const LAUNCH_SLACK_SECS = 60;
+export const CREATOR_LAUNCH_AFTER = 20;
 
 export const fee = (raw: number) => Math.ceil((raw * APP_FEE_BPS) / 10_000);
 const ata = (owner: PublicKey) => getAssociatedTokenAddressSync(USDC_MINT, owner, true);
@@ -150,7 +156,7 @@ export async function createIxs(c: PmAmmClient, me: PublicKey, p: { asset: Asset
     ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }),
     await c.ix.initializeBetVault({
       authority: me, vaultId, name: betName(p.asset, p.thrPct, p.minutes),
-      commitDurationSecs: p.startsInSecs, marketDurationSecs: p.minutes * 60 + 30, // +30 s for the launch to land
+      commitDurationSecs: p.startsInSecs, marketDurationSecs: p.minutes * 60 + LAUNCH_SLACK_SECS,
       minTotal: 1_000_000, lpBps: 0, resolver: RESOLVER, voidGraceSecs: 3600,
       allowlist: p.opponent ? [me, p.opponent] : [],
     }),
