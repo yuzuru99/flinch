@@ -64,6 +64,7 @@ async function readBet(conn, key) {
   if (!m || !pk(40).equals(RESOLVER)) return { foreign: true };
   const n = d[224];
   return {
+    creator: pk(8),
     asset: m[1], thr: Number(m[2]), minutes: Number(m[3]),
     commitEnd: Number(d.readBigInt64LE(176)), yes: u64(192), no: u64(200),
     allowlist: Array.from({ length: n }, (_, i) => pk(225 + 32 * i).toBase58()),

@@ -6,7 +6,7 @@ const call = (method, query, body) => new Promise((r) => { const res = { hd: {},
 const b = process.argv[2];
 const g = await call("GET", { b }); console.log(g.c, JSON.stringify(g.j, null, 1).slice(0, 1500));
 const kp = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(new URL("../../keeper/secrets/devnet-player2.json", import.meta.url)))));
-const p = await call("POST", { b, side: "freeze", amount: "1" }, { account: kp.publicKey.toBase58() }); console.log(p.c, p.j.message);
+const p = await call("POST", { b, side: process.argv[4] || "freeze", amount: process.argv[5] || "1" }, { account: kp.publicKey.toBase58() }); console.log(p.c, p.j.message);
 if (p.j.transaction && process.argv[3] === "send") {
   const tx = Transaction.from(Buffer.from(p.j.transaction, "base64")); tx.partialSign(kp);
   const conn = new Connection("https://api.devnet.solana.com", "confirmed");
