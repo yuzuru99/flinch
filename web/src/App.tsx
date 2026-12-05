@@ -517,8 +517,12 @@ export default function App() {
           </section>
         )}
 
+        <div className="sect">
+          <h2>This round</h2>
+          <span className="muted small">{cur ? "Buy or sell Flinch and Freeze against the pot until entries close." : "Nothing to trade right now. Stake on the next round below."}</span>
+        </div>
         <Ticket
-          key={cur?.pda.toBase58() ?? "none"}
+          key={`ticket-${cur?.pda.toBase58() ?? "none"}`}
           market={cur}
           pFlinch={pFlinch}
           hold={curHold}
@@ -530,7 +534,7 @@ export default function App() {
         />
 
         <StakePanel
-          key={nextBet?.key ?? "none"}
+          key={`stake-${nextBet?.key ?? "none"}`}
           vault={nextBet}
           asset={asset}
           liveEnds={cur?.endTs ?? null}
@@ -719,7 +723,12 @@ function StakePanel(props: {
   const btn = (side: Side) => (
     <button className={`stake ${side}`} disabled={!can} onClick={() => onStake(side, Math.floor(amt * 1e6), v)}>
       Stake on {sideName(side)}
-      <small>{pays(side) != null ? `pays ×${pays(side)!.toFixed(2)} if it ${side === "flinch" ? "flinches" : "freezes"}` : ""}</small>
+      <small>{(() => {
+        const x = pays(side), other = side === "flinch" ? no : yes;
+        if (x == null) return "";
+        if (other === 0) return "first on this side; needs a stake on the other";
+        return `pays ×${x.toFixed(2)} if it ${side === "flinch" ? "flinches" : "freezes"}`;
+      })()}</small>
     </button>
   );
   return (
@@ -729,7 +738,7 @@ function StakePanel(props: {
         <span className="when">{closing ? "starting…" : `${liveEnds ? "starts when this one ends" : "starts"} in ${clock(left)}`}</span>
       </div>
       <p className="muted small">
-        Stake on the {asset} round after this one: will it move ±{v.thrPct.toFixed(3)}% within {v.minutes} minutes? The winning side splits the whole pot. The pot is also that round's liquidity, so traders who lose during the round add to it and traders who win take from it. If one side is still empty when staking closes, the round doesn't start and every stake can be refunded.
+        Stake on {liveEnds ? `the ${asset} round after this one` : `the next ${asset} round`}: will it move ±{v.thrPct.toFixed(3)}% within {v.minutes} minutes? The winning side splits the whole pot. The pot is also that round's liquidity, so traders who lose during the round add to it and traders who win take from it. If one side is still empty when staking closes, the round doesn't start and every stake can be refunded.
       </p>
       <div className="potbar" aria-label={`Pot ${fmtUsd(pot)}: ${fmtUsd(yes)} on Flinch, ${fmtUsd(no)} on Freeze`}>
         <span className="fl" style={{ flexGrow: Math.max(yes, pot ? 0 : 1) }} />

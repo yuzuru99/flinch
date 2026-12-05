@@ -347,3 +347,7 @@ footer .err { color: var(--flinch); }
   .stakeform { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .stakeform .amt, .stakeform .chips { grid-column: 1 / -1; }
 }
+
+.sect { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin-top: 22px; }
+.sect h2 { margin: 0; }
+.sect + .console { margin-top: 10px; }
