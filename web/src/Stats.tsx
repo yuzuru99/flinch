@@ -1,14 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import type { Connection } from "@solana/web3.js";
 import { KEEPER, USDC_LABEL, explorerAddr, explorerTx } from "./config";
-import type { FlinchMarket } from "./lib/data";
 import { keeperMemos, type LedgerRow, type SettleRow } from "./lib/onchain";
 
 const fmt = (v: number, d = 2) => v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
 const sgn = (v: number, d = 2) => `${v >= 0 ? "+" : "−"}${fmt(Math.abs(v), d)}`;
 const pct = (v: number) => `${Math.round(v * 100)}%`;
 
-export default function Stats({ conn, markets }: { conn: Connection; markets: FlinchMarket[] }) {
+export default function Stats({ conn }: { conn: Connection }) {
   const [data, setData] = useState<{ ledgers: LedgerRow[]; settles: SettleRow[] } | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -27,20 +26,14 @@ export default function Stats({ conn, markets }: { conn: Connection; markets: Fl
     return () => { stop = true; clearInterval(id); };
   }, [conn]);
 
-  const settled = useMemo(() => markets.filter((m) => m.winner).sort((a, b) => a.endTs - b.endTs), [markets]);
-  const byAsset = (a: string) => settled.filter((m) => m.asset === a);
-  const rate = (xs: FlinchMarket[]) => (xs.length ? xs.filter((m) => m.winner === "flinch").length / xs.length : 0);
+  // every settlement Flinch has written, oldest first: player bets (v4) and the retired house rounds
+  const settled = useMemo(() => [...(data?.settles ?? [])].sort((a, b) => a.blockTime - b.blockTime), [data]);
+  const bets = settled.filter((s) => s.kind === "bet");
+  const byAsset = (a: string) => settled.filter((s) => s.asset === a);
+  const rate = (xs: SettleRow[]) => (xs.length ? xs.filter((s) => s.outcome === "flinch").length / xs.length : 0);
 
   const L = data?.ledgers ?? [];
   const S = data?.settles ?? [];
-  const traders = useMemo(() => {
-    const t = new Map<string, { rounds: number; pnl: number }>();
-    for (const l of L) for (const x of l.traders) {
-      const o = t.get(x.id) || { rounds: 0, pnl: 0 };
-      o.rounds++; o.pnl += x.pnl; t.set(x.id, o);
-    }
-    return [...t.entries()].map(([id, v]) => ({ id, ...v })).sort((a, b) => b.pnl - a.pnl);
-  }, [L]);
   const trades = L.reduce((a, l) => a + l.trades, 0);
   const volume = L.reduce((a, l) => a + l.volume, 0);
   const kvol = L.reduce((a, l) => a + l.keeperVolume, 0);
@@ -57,28 +50,27 @@ export default function Stats({ conn, markets }: { conn: Connection; markets: Fl
       <section className="sheet">
         <h1>Stats</h1>
         <p className="lede">
-          Everything on this page is read from Solana: the round accounts themselves, and the memos the keeper writes when it settles a round and when it closes the round's books. No database sits in between.
+          Everything on this page is read from Solana: the memo Flinch's resolver writes into every settlement, with each exchange's prices and seconds. No database sits in between.
         </p>
         {err && <p className="warn">Could not reach the RPC: {err.slice(0, 120)}</p>}
         <dl className="kpis">
-          <div><dt>rounds settled</dt><dd>{fmt(settled.length, 0)}</dd></div>
+          <div><dt>bets settled</dt><dd>{data ? fmt(bets.length, 0) : "–"}</dd></div>
+          <div><dt>all settlements</dt><dd>{data ? fmt(settled.length, 0) : "–"}</dd></div>
           <div><dt>Flinch hit rate, BTC</dt><dd>{pct(rate(byAsset("BTC")))}<small> of {byAsset("BTC").length}</small></dd></div>
           <div><dt>Flinch hit rate, SOL</dt><dd>{pct(rate(byAsset("SOL")))}<small> of {byAsset("SOL").length}</small></dd></div>
-          <div><dt>traders</dt><dd>{data ? traders.length : "–"}</dd></div>
-          <div><dt>trades / volume</dt><dd>{data ? `${trades} / ${fmt(volume, 0)}` : "–"}</dd></div>
-          <div><dt>keeper result</dt><dd className={kpnl >= 0 ? "" : "fl"}>{data ? sgn(kpnl) : "–"}</dd></div>
+          <div><dt>Flinch hit rate, ETH</dt><dd>{pct(rate(byAsset("ETH")))}<small> of {byAsset("ETH").length}</small></dd></div>
         </dl>
         <p className="muted small">
-          Traders and volume exclude the keeper's own price-keeping trades ({fmt(kvol, 0)} {USDC_LABEL} so far). Trader and keeper figures cover the {L.length} rounds whose books are closed on chain; older rounds are being backfilled.
+          Settlements include the house-funded six-minute rounds Flinch ran before switching to player-funded bets; they use the same line rule and the same four-exchange median, so they still say whether the line is fair and whether the exchanges agree.
         </p>
       </section>
 
       <section className="sheet">
         <h2>Is the line fair?</h2>
         <p className="muted small">
-          Each round's line is set so Flinch should win half the time. The chart shows the Flinch win rate over the last 50 rounds as the rounds go by; the shaded band is where a fair coin lands 95% of the time.
+          The suggested line is set so Flinch should win half the time. The chart shows the Flinch win rate over the last 50 rounds as the rounds go by; the shaded band is where a fair coin lands 95% of the time.
         </p>
-        <Rolling series={[{ name: "BTC", cls: "ink", xs: byAsset("BTC") }, { name: "SOL", cls: "fz", xs: byAsset("SOL") }]} />
+        <Rolling series={[{ name: "BTC", cls: "ink", xs: byAsset("BTC") }, { name: "SOL", cls: "fz", xs: byAsset("SOL") }, { name: "ETH", cls: "fl", xs: byAsset("ETH") }]} />
       </section>
 
       <section className="sheet two">
@@ -93,37 +85,21 @@ export default function Stats({ conn, markets }: { conn: Connection; markets: Fl
           <p className="muted small">"Flip" counts rounds where at least one exchange, on its own, would have called the other side. Those are the rounds the median protects.</p>
         </div>
         <div>
-          <h2>Keeper's books</h2>
-          <p className="muted small">The keeper seeds every pool and keeps it priced. Its result per round over the last {Math.min(120, L.length)} closed rounds, newest on the right (red is a loss); the line is the running total over those rounds.</p>
+          <h2>The retired house rounds</h2>
+          <p className="muted small">Before bets were player-funded, the keeper seeded every six-minute round with its own liquidity and kept it priced. Its result over the last {Math.min(120, L.length)} rounds whose books it closed, newest on the right (red is a loss): this is why Flinch now lets players fund every pot.</p>
           <Bars rows={L.slice(0, 120).reverse()} />
+          <p className="muted small">Total over {L.length} closed rounds: {data ? sgn(kpnl) : "–"} {USDC_LABEL}, with {fmt(kvol, 0)} {USDC_LABEL} of price-keeping trades; players traded {fmt(volume, 0)} {USDC_LABEL} in {trades} trades.</p>
         </div>
-      </section>
-
-      <section className="sheet">
-        <h2>Leaderboard</h2>
-        {traders.length === 0 ? (
-          <p className="muted small">No trader results on chain yet. Be the first: pick a side on the market page.</p>
-        ) : (
-          <table className="board">
-            <thead><tr><th>wallet</th><th>rounds</th><th>result ({USDC_LABEL})</th></tr></thead>
-            <tbody>
-              {traders.slice(0, 20).map((t, i) => (
-                <tr key={t.id}><td>{i + 1}. {t.id}…</td><td>{t.rounds}</td><td className={t.pnl >= 0 ? "fz" : "fl"}>{sgn(t.pnl)}</td></tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-        <p className="muted small">Result per round = USDC in and out of the pool plus winning shares held at the deadline. Wallets are shortened to their first eight characters, as the keeper records them.</p>
       </section>
 
       <section className="sheet">
         <h2>Latest settlements</h2>
         <table className="board">
-          <thead><tr><th>round</th><th>line</th><th>Binance</th><th>OKX</th><th>Coinbase</th><th>Kraken</th><th>median</th><th>result</th></tr></thead>
+          <thead><tr><th>settlement</th><th>line</th><th>Binance</th><th>OKX</th><th>Coinbase</th><th>Kraken</th><th>median</th><th>result</th></tr></thead>
           <tbody>
             {S.slice(0, 12).map((s) => (
               <tr key={s.sig}>
-                <td><a href={explorerTx(s.sig)} target="_blank" rel="noreferrer">{s.asset} {new Date(s.blockTime * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}</a></td>
+                <td><a href={s.kind === "bet" && s.vault ? `#b/${s.vault}` : explorerTx(s.sig)} target={s.kind === "bet" ? undefined : "_blank"} rel="noreferrer">{s.kind === "bet" ? "bet" : "round"} {s.asset} {new Date(s.blockTime * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}</a></td>
                 <td>±{s.thrPct.toFixed(3)}%</td>
                 {["binance", "okx", "coinbase", "kraken"].map((v) => {
                   const x = s.venues.find((y) => y.name === v);
@@ -136,19 +112,19 @@ export default function Stats({ conn, markets }: { conn: Connection; markets: Fl
           </tbody>
         </table>
         <p className="muted small">
-          Keeper wallet <a href={explorerAddr(KEEPER.toBase58())} target="_blank" rel="noreferrer">{KEEPER.toBase58().slice(0, 8)}…</a>. Each row links to the settle transaction and its memo.
+          Resolver wallet <a href={explorerAddr(KEEPER.toBase58())} target="_blank" rel="noreferrer">{KEEPER.toBase58().slice(0, 8)}…</a>. Bets link to their page (with the full proof); rounds link to the settle transaction and its memo.
         </p>
       </section>
     </div>
   );
 }
 
-function Rolling({ series }: { series: { name: string; cls: string; xs: FlinchMarket[] }[] }) {
+function Rolling({ series }: { series: { name: string; cls: string; xs: SettleRow[] }[] }) {
   const W = 1000, H = 220, N = 50;
   const lines = series.map((s) => {
     const pts: [number, number][] = [];
     for (let i = N; i <= s.xs.length; i++) {
-      const win = s.xs.slice(i - N, i).filter((m) => m.winner === "flinch").length / N;
+      const win = s.xs.slice(i - N, i).filter((m) => m.outcome === "flinch").length / N;
       pts.push([i, win]);
     }
     return { ...s, pts };

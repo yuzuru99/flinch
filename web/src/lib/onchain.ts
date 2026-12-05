@@ -18,6 +18,9 @@ export interface LedgerRow {
 }
 
 export interface SettleRow {
+  /** "bet" = a player-funded bet (v4); "round" = a retired house-funded round (v2/v3). */
+  kind: "bet" | "round";
+  vault?: string;
   market: string | null;
   asset: string;
   thrPct: number;
@@ -44,8 +47,25 @@ export function parseLedger(memo: string, sig: string): LedgerRow | null {
   };
 }
 
+const legsOf = (s: string) => s.split(";").filter(Boolean).map((v) => {
+  const [name, rest] = v.split("=");
+  const [a, b] = rest.split(">");
+  const pa = Number(a.split("@")[0]), pb = Number(b.split("@")[0]);
+  return { name, move: (pb / pa - 1) * 100, endSec: Number(b.split("@")[1]) };
+});
+
 export function parseSettle(memo: string, sig: string, blockTime: number): SettleRow | null {
   const m = stripLen(memo);
+  if (m.startsWith("flinch:v4|")) {
+    // flinch:v4|vault|market|ASSET|move|thr=..%|win=a-b|median=..%|FLINCH|venue=p@s>p@s;...
+    const p = m.split("|");
+    const venues = legsOf(p[9] || "");
+    return {
+      kind: "bet", vault: p[1], market: p[2], asset: p[3], thrPct: parseFloat((p[5] || "").replace("thr=", "")),
+      medianMove: parseFloat((p[7] || "").replace("median=", "")), outcome: p[8] === "FLINCH" ? "flinch" : "freeze",
+      venues: venues.map(({ name, move }) => ({ name, move })), endSec: Number((/-(\d+)$/.exec(p[6] || "") || [])[1] || 0), sig, blockTime,
+    };
+  }
   if (!m.startsWith("flinch:v2|") && !m.startsWith("flinch:v3|")) return null;
   const p = m.split("|");
   const v3 = p[0] === "flinch:v3";
@@ -61,7 +81,7 @@ export function parseSettle(memo: string, sig: string, blockTime: number): Settl
     return { name, move: (pb / pa - 1) * 100, endSec: Number(b.split("@")[1]) };
   });
   const endSec = Math.max(...venues.map((v) => v.endSec), 0);
-  return { market: v3 ? p[1] : null, asset, thrPct, medianMove, outcome, venues: venues.map(({ name, move }) => ({ name, move })), endSec, sig, blockTime };
+  return { kind: "round", market: v3 ? p[1] : null, asset, thrPct, medianMove, outcome, venues: venues.map(({ name, move }) => ({ name, move })), endSec, sig, blockTime };
 }
 
 /** Walk the keeper's history newest-first, up to `pages` × 1000 transactions. */

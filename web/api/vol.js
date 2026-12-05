@@ -4,7 +4,7 @@
 // same rule the keeper uses to open rounds (out-of-sample hit rate 50.8%).
 // Optional ?move=<pct so far>&left=<seconds>&thr=<pct>&dur=<seconds> also returns the fair odds that
 // the final move ends at least thr away from the start, as the keeper prices it.
-const SYMBOLS = { BTC: "BTCUSDT", SOL: "SOLUSDT" };
+const SYMBOLS = { BTC: "BTCUSDT", ETH: "ETHUSDT", SOL: "SOLUSDT" };
 const K = 0.59;
 
 function erf(x) {
@@ -34,7 +34,7 @@ export default async function handler(req, res) {
         price: s.last,
         asOf: s.asOf,
         sigma1mPct: +(s.sigma1m * 100).toFixed(4),
-        fiftyFiftyMovePct: Object.fromEntries([1, 5, 6, 15].map((m) => [`${m}m`, +(K * s.sigma1m * Math.sqrt(m) * 100).toFixed(4)])),
+        fiftyFiftyMovePct: Object.fromEntries([1, 5, 6, 15, 30, 60].map((m) => [`${m}m`, +(K * s.sigma1m * Math.sqrt(m) * 100).toFixed(4)])),
       };
     }
     const q = req.query || {};
