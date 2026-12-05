@@ -46,7 +46,7 @@ function App() {
         </div>
         <div className="strip">
           <IceChart ticks={ticks} startTs={T0} endTs={T0 + DUR} startPx={P0} thr={THR} now={Math.min(now, T0 + DUR + 1)} />
-          {ended && <div className="stamp flinch">Flinched</div>}
+          {ended && <div className="verdict flinch">Flinched</div>}
         </div>
         <dl className="readout">
           <div><dt>start</dt><dd>${P0.toLocaleString()}</dd></div>

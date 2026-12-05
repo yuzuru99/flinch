@@ -18,6 +18,7 @@ import {
 } from "./lib/data";
 import { marketState, minOutput, quoteSwap } from "./lib/pm";
 import IceChart from "./IceChart";
+import Settings from "./Settings";
 import { stamp as stampSfx } from "./lib/sfx";
 import Stats from "./Stats";
 import Api from "./Api";
@@ -292,6 +293,7 @@ export default function App() {
             Get test {USDC_LABEL}
           </button>
         )}
+        <Settings />
         <WalletMultiButton />
       </header>
 
@@ -335,7 +337,7 @@ export default function App() {
           <div className="strip">
             <IceChart ticks={tk} startTs={shown?.startTs ?? null} endTs={shown?.endTs ?? null} startPx={shownPx} thr={shown ? shown.thrPct / 100 : null} now={now} />
             {stamp && (
-              <div className={`stamp ${stamp}`} key={`${justEnded?.startTs}-${stamp}`} aria-live="polite">
+              <div className={`verdict ${stamp}`} key={`${justEnded?.startTs}-${stamp}`} aria-live="polite">
                 {stamp === "flinch" ? "Flinched" : stamp === "freeze" ? "Froze" : "Settling…"}
               </div>
             )}

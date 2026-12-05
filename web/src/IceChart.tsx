@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import type { Tick } from "./lib/data";
-import { creak, onSfx, setSfx, sfxOn, shatter } from "./lib/sfx";
+import { creak, shatter } from "./lib/sfx";
 
 /**
  * "Thin ice": the band between the two lines is a sheet of ice. The price is a crack running
@@ -19,21 +19,6 @@ function rng(seed: number) {
   return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296);
 }
 const easeOut = (x: number) => 1 - Math.pow(1 - Math.min(1, Math.max(0, x)), 3);
-
-export function SfxToggle() {
-  const [on, setOn] = useState(sfxOn());
-  useEffect(() => onSfx(setOn), []);
-  return (
-    <button type="button" className="sfx" aria-pressed={on} onClick={() => setSfx(!on)} title={on ? "Turn sound off" : "Turn sound on"}>
-      <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
-        <path d="M3 8h3l4-3.5v11L6 12H3z" fill="currentColor" />
-        {on ? <path d="M13 7a4 4 0 0 1 0 6M15.5 4.8a7 7 0 0 1 0 10.4" stroke="currentColor" strokeWidth="1.6" fill="none" strokeLinecap="round" />
-          : <path d="M13 7.5l5 5M18 7.5l-5 5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />}
-      </svg>
-      {on ? "Sound on" : "Sound off"}
-    </button>
-  );
-}
 
 export default function IceChart(props: Props) {
   const ref = useRef<HTMLCanvasElement>(null);
@@ -127,6 +112,7 @@ export default function IceChart(props: Props) {
       const prox = hasBand && inRound.length ? Math.abs(moveOf(last.p)) / thr! : 0;
       const progress = hasBand ? Math.min(1, Math.max(0, (tNow - startTs!) / Math.max(1, t1 - startTs!))) : 0;
       const running = hasBand && now < t1;
+      const iceScale = hasBand ? Math.max(0.45, Math.min(1, (yD - yU) / 240, (x1 - x0) / 700)) : 1;
 
       // where the price got out of the band: the ice breaks there (positions follow the y-range)
       if (hasBand) {
@@ -291,7 +277,7 @@ export default function IceChart(props: Props) {
             if (m >= 1) continue;
             const r = rng(Math.round(kk.t * 97));
             const grow = reduce ? 1 : easeOut((now - kk.t) / 2.5);
-            const len = (10 + 70 * Math.pow(m, 1.4)) * grow;
+            const len = (10 + 70 * Math.pow(m, 1.4)) * grow * iceScale;
             const dir = moveOf(kk.p) >= 0 ? -1 : 1;
             const branch = (x: number, y: number, ang: number, len: number, wdt: number, depth: number) => {
               g.lineWidth = wdt; g.beginPath(); g.moveTo(x, y);
@@ -322,7 +308,16 @@ export default function IceChart(props: Props) {
       }
 
       // impacts: a hole punched in the rim, a flash, and a star of cracks that runs into the sheet
+      // a big star only for breaks at least 20 s apart on the same side; the rest just tear the rim
+      const lastStar = { up: -1e12, down: -1e12 };
+      let lastTear = -1e12;
+      const lastStarX: Record<string, number> = {};
       if (hasBand) for (const e of impacts) {
+        const side = e.up ? "up" : "down";
+        const star = e.t - lastStar[side] >= 20 && e.x - (lastStarX[side] ?? -1e9) >= 110;
+        if (star) { lastStar[side] = e.t; lastStarX[side] = e.x; }
+        if (!star && e.x - lastTear < 14) continue;
+        lastTear = e.x;
         const age = (ts - e.born) / 1000;
         const gr = reduce ? 1 : easeOut(age / 0.5);
         const r = rng(Math.round(e.t) * 7 + (e.up ? 7 : 9));
@@ -333,6 +328,7 @@ export default function IceChart(props: Props) {
           fl.addColorStop(1, "rgba(255,255,255,0)");
           g.fillStyle = fl; g.fillRect(e.x - 200, e.y - 200, 400, 400);
         }
+        if (star) {
         g.save();
         g.beginPath(); g.rect(x0, yU, x1 - x0, yD - yU); g.clip();
         // dark chipped hole
@@ -344,8 +340,8 @@ export default function IceChart(props: Props) {
         for (let i = 0; i < 12; i++) {
           let a = inward * (Math.PI / 2) + (i / 11 - 0.5) * 2.9 + (r() - 0.5) * 0.25;
           let x = e.x, y = e.y;
-          const len = (35 + r() * 85) * gr;
-          g.strokeStyle = dark ? "rgba(235,252,255,0.9)" : "rgba(15,65,82,0.75)";
+          const len = (35 + r() * 85) * gr * iceScale;
+          g.strokeStyle = dark ? "rgba(235,252,255,0.7)" : "rgba(15,65,82,0.75)";
           g.lineWidth = i % 3 ? 1 : 1.8;
           g.beginPath(); g.moveTo(x, y);
           for (let s = 0; s < 6; s++) { x += Math.cos(a) * (len / 6); y += Math.sin(a) * (len / 6); g.lineTo(x, y); a += (r() - 0.5) * 0.6; }
@@ -356,13 +352,14 @@ export default function IceChart(props: Props) {
         for (const rad of [24, 52]) {
           g.beginPath();
           for (let s = 0; s <= 14; s++) {
-            const a = inward * (Math.PI / 2) + (s / 14 - 0.5) * 2.9, rr = (rad + r() * 8) * gr;
+            const a = inward * (Math.PI / 2) + (s / 14 - 0.5) * 2.9, rr = (rad + r() * 8) * gr * iceScale;
             const x = e.x + Math.cos(a) * rr, y = e.y + Math.sin(a) * rr;
             s ? g.lineTo(x, y) : g.moveTo(x, y);
           }
           g.stroke();
         }
         g.restore();
+        }
         // jagged red tear in the rim
         g.strokeStyle = col("--flinch"); g.lineWidth = 2;
         g.beginPath(); g.moveTo(e.x - 16, e.y);
@@ -413,11 +410,8 @@ export default function IceChart(props: Props) {
   }, []);
 
   return (
-    <>
-      <div className="seismo" ref={box}>
-        <canvas ref={ref} role="img" aria-label="Live price as a crack through a sheet of ice between the two lines" />
-      </div>
-      <SfxToggle />
-    </>
+    <div className="seismo" ref={box}>
+      <canvas ref={ref} role="img" aria-label="Live price as a crack through a sheet of ice between the two lines" />
+    </div>
   );
 }
