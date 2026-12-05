@@ -2,11 +2,8 @@
 // the unsigned stake transaction for the wallet that asked. Any Blink client (X via a Blink
 // extension, dial.to, wallets) can take a side without opening the app.
 //   GET/POST /api/actions/bet?b=<bet vault>[&side=flinch|freeze&amount=<USDC>]
-import { ComputeBudgetProgram, Connection, PublicKey, Transaction } from "@solana/web3.js";
-import { createAssociatedTokenAccountIdempotentInstruction, createTransferCheckedInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
-import { createRequire } from "module";
-// the SDK's ESM build imports a named export from a CommonJS module, which Node rejects; use its CJS build
-const { PmAmmClient, decodeName, deriveBetPositionPda } = createRequire(import.meta.url)("@pm-amm/sdk");
+import { ComputeBudgetProgram, Connection, PublicKey, SystemProgram, Transaction, TransactionInstruction } from "@solana/web3.js";
+import { TOKEN_PROGRAM_ID, createAssociatedTokenAccountIdempotentInstruction, createTransferCheckedInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
 
 const CLUSTER = process.env.CLUSTER || "devnet";
 const RPC = process.env.RPC_URL || (CLUSTER === "mainnet" ? "https://api.mainnet-beta.solana.com" : "https://api.devnet.solana.com");
@@ -30,17 +27,42 @@ const fail = (res, code, message) => res.status(code).json({ message });
 const usd = (raw) => (raw / 1e6).toFixed(2);
 const fee = (raw) => Math.ceil((raw * FEE_BPS) / 10_000);
 
+// pm-AMM BetVault layout (after the 8-byte discriminator), read directly so this function needs
+// only web3.js: authority@8 resolver@40 name@112 commit_end@176 yes@192 no@200 allowlist_len@224
+// allowlist@225 launched@481 settled@517 refunding@542 voided@551
+const BET_COMMIT = Buffer.from([235, 172, 63, 85, 225, 13, 148, 42]);
 async function readBet(conn, key) {
-  const c = PmAmmClient.readOnly(conn, PROGRAM_ID, USDC);
-  const v = await c.program.account.betVault.fetchNullable(key);
-  if (!v) return null;
-  const m = NAME_RE.exec(decodeName(v.name));
-  if (!m || !v.resolver.equals(RESOLVER)) return { foreign: true };
+  const a = await conn.getAccountInfo(key);
+  if (!a) return null;
+  if (!a.owner.equals(PROGRAM_ID) || a.data.length < 553) return { foreign: true };
+  const d = a.data, pk = (o) => new PublicKey(d.subarray(o, o + 32)), u64 = (o) => Number(d.readBigUInt64LE(o));
+  const name = Buffer.from(d.subarray(112, 176)).toString("utf8").replace(/\0+$/, "");
+  const m = NAME_RE.exec(name);
+  if (!m || !pk(40).equals(RESOLVER)) return { foreign: true };
+  const n = d[224];
   return {
-    c, v, asset: m[1], thr: Number(m[2]), minutes: Number(m[3]),
-    yes: v.yesTotal.toNumber(), no: v.noTotal.toNumber(), commitEnd: v.commitEndTs.toNumber(),
-    allowlist: v.allowlist.slice(0, v.allowlistLen).map((k) => k.toBase58()),
+    asset: m[1], thr: Number(m[2]), minutes: Number(m[3]),
+    commitEnd: Number(d.readBigInt64LE(176)), yes: u64(192), no: u64(200),
+    allowlist: Array.from({ length: n }, (_, i) => pk(225 + 32 * i).toBase58()),
+    launched: d[481] === 1, settled: d[517] === 1, refunding: d[542] === 1, voided: d[551] === 1,
   };
+}
+const positionPda = (vault, owner) => PublicKey.findProgramAddressSync([Buffer.from("bet_position"), vault.toBuffer(), owner.toBuffer()], PROGRAM_ID)[0];
+function betCommitIx(vault, signer, side, amount) {
+  const data = Buffer.alloc(17);
+  BET_COMMIT.copy(data, 0); data[8] = side === "flinch" ? 0 : 1; data.writeBigUInt64LE(BigInt(amount), 9);
+  return new TransactionInstruction({
+    programId: PROGRAM_ID, data,
+    keys: [
+      { pubkey: signer, isSigner: true, isWritable: true },
+      { pubkey: vault, isSigner: false, isWritable: true },
+      { pubkey: getAssociatedTokenAddressSync(USDC, vault, true), isSigner: false, isWritable: true },
+      { pubkey: getAssociatedTokenAddressSync(USDC, signer, true), isSigner: false, isWritable: true },
+      { pubkey: positionPda(vault, signer), isSigner: false, isWritable: true },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+      { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+  });
 }
 
 export default async function handler(req, res) {
@@ -56,7 +78,7 @@ export default async function handler(req, res) {
   if (!bet) return fail(res, 404, "No such bet.");
   if (bet.foreign) return fail(res, 400, "This vault is not a Flinch bet.");
   const now = Math.floor(Date.now() / 1000);
-  const open = !bet.v.launched && !bet.v.refunding && !bet.v.voided && now < bet.commitEnd - 5;
+  const open = !bet.launched && !bet.refunding && !bet.voided && now < bet.commitEnd - 5;
   const question = `Will ${bet.asset} move ${bet.thr.toFixed(3)}% either way within ${bet.minutes} minutes?`;
 
   if (req.method === "GET") {
@@ -77,7 +99,7 @@ export default async function handler(req, res) {
       title: question,
       description: desc,
       label: open ? "Take a side" : "Staking closed",
-      ...(open ? {} : { disabled: true, error: { message: bet.v.settled ? "This bet is settled. See the result on Flinch." : "Staking has closed for this bet." } }),
+      ...(open ? {} : { disabled: true, error: { message: bet.settled ? "This bet is settled. See the result on Flinch." : "Staking has closed for this bet." } }),
       links: {
         actions: [
           { type: "transaction", label: `Flinch 5 ${LABEL}`, href: href("flinch", 5) },
@@ -111,13 +133,13 @@ export default async function handler(req, res) {
     if (bal < amount + fee(amount)) return fail(res, 400, `Not enough ${LABEL}: you need ${usd(amount + fee(amount))}.${CLUSTER === "devnet" ? " Get test mUSDC on the Flinch app." : ""}`);
     const tx = new Transaction().add(
       ComputeBudgetProgram.setComputeUnitLimit({ units: 300_000 }),
-      await bet.c.ix.betCommit({ signer: account, betVault: key, side: side === "flinch" ? "yes" : "no", amount }),
+      betCommitIx(key, account, side, amount),
       createAssociatedTokenAccountIdempotentInstruction(account, ata(RESOLVER), RESOLVER, USDC),
       createTransferCheckedInstruction(ata(account), USDC, ata(RESOLVER), account, fee(amount), 6),
     );
     tx.feePayer = account;
     tx.recentBlockhash = (await conn.getLatestBlockhash("confirmed")).blockhash;
-    const already = await conn.getAccountInfo(deriveBetPositionPda(PROGRAM_ID, key, account)).then((a) => !!a).catch(() => false);
+    const already = await conn.getAccountInfo(positionPda(key, account)).then((a) => !!a).catch(() => false);
     return res.status(200).json({
       type: "transaction",
       transaction: tx.serialize({ requireAllSignatures: false, verifySignatures: false }).toString("base64"),
